@@ -1,0 +1,1222 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>RDP Web Gateway</title>
+<style>
+  * {
+    margin: 0;
+    padding: 0;
+    box-sizing: border-box;
+  }
+
+  :root {
+    --bg-primary: #0a0c10;
+    --bg-secondary: #1e1f24;
+    --bg-tertiary: #2c2d34;
+    --surface: #25262e;
+    --surface-hover: #33353f;
+    --border: #3a3c47;
+    --accent: #4c9aff;
+    --accent-hover: #3a7fdf;
+    --accent-glow: rgba(76, 154, 255, 0.25);
+    --text-primary: #f0f0f0;
+    --text-secondary: #b8b9c4;
+    --text-muted: #7c7f8c;
+    --success: #2bae66;
+    --warning: #ffb74d;
+    --error: #f55c5c;
+    --danger: #e34d4d;
+    --log-bg: #06080c;
+    --shadow-sm: 0 4px 12px rgba(0, 0, 0, 0.4);
+    --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.5);
+    --radius-md: 10px;
+    --radius-lg: 16px;
+  }
+
+  body {
+    background: var(--bg-primary);
+    font-family: 'Segoe UI', 'Inter', system-ui, -apple-system, 'Roboto', sans-serif;
+    height: 100vh;
+    display: flex;
+    flex-direction: column;
+    color: var(--text-primary);
+    overflow: hidden;
+  }
+
+  
+  #toolbar {
+    background: rgba(30, 31, 36, 0.92);
+    backdrop-filter: blur(12px);
+    border-bottom: 1px solid var(--border);
+    padding: 8px 24px;
+    display: flex;
+    gap: 20px;
+    align-items: center;
+    flex-wrap: wrap;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
+    z-index: 100;
+  }
+
+  .toolbar-brand {
+    font-weight: 600;
+    font-size: 1rem;
+    letter-spacing: 0.5px;
+    background: linear-gradient(135deg, #e0e0e0, #b0b3c0);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+    border-right: 1px solid var(--border);
+    padding-right: 20px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .toolbar-brand::before {
+    content: "🖥️";
+    font-size: 1.2rem;
+    background: none;
+    -webkit-background-clip: unset;
+    color: var(--accent);
+  }
+
+  #status {
+    font-size: 0.8rem;
+    background: var(--bg-tertiary);
+    padding: 5px 12px;
+    border-radius: 40px;
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    letter-spacing: 0.3px;
+    border: 1px solid var(--border);
+  }
+
+  #status::before {
+    content: "●";
+    font-size: 10px;
+    animation: pulse 1.5s infinite;
+  }
+
+  @keyframes pulse {
+    0% { opacity: 0.5; transform: scale(0.9);}
+    100% { opacity: 1; transform: scale(1.2);}
+  }
+
+  
+  .net-stats {
+    display: none;
+    align-items: center;
+    gap: 14px;
+    font-size: 0.72rem;
+    color: var(--text-secondary);
+    background: var(--bg-tertiary);
+    padding: 5px 14px;
+    border-radius: 40px;
+    border: 1px solid var(--border);
+    font-family: 'SF Mono', Menlo, monospace;
+  }
+  .net-stats.active { display: inline-flex; }
+  .net-stat-item { display: inline-flex; align-items: center; gap: 4px; }
+  .net-stat-label { opacity: 0.6; }
+  .net-stat-value { color: var(--success); font-weight: 600; }
+  .net-stat-value.warn { color: var(--warning); }
+  .net-stat-value.error { color: var(--error); }
+
+  .toolbar-buttons {
+    display: flex;
+    gap: 10px;
+    margin-left: auto;
+  }
+
+  button {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    color: var(--text-primary);
+    padding: 6px 16px;
+    border-radius: 8px;
+    cursor: pointer;
+    font-size: 0.8rem;
+    font-weight: 500;
+    transition: all 0.2s ease;
+    backdrop-filter: blur(2px);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  button i { font-style: normal; font-weight: 600; }
+
+  button:hover {
+    background: var(--surface-hover);
+    border-color: var(--accent);
+    transform: translateY(-1px);
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.3);
+  }
+
+  button:active {
+    transform: translateY(1px);
+  }
+
+  #btnCad {
+    background: #2d3e5a;
+    border-color: #4c6a8a;
+  }
+
+  #btnCad:hover {
+    background: #3e5a7a;
+  }
+
+  #btnDisconnect {
+    background: rgba(227, 77, 77, 0.2);
+    border-color: var(--danger);
+    color: #ff9e9e;
+  }
+
+  #btnDisconnect:hover {
+    background: rgba(227, 77, 77, 0.4);
+    color: #fff;
+  }
+
+  
+  #configForm {
+    background: var(--bg-secondary);
+    border-radius: var(--radius-lg);
+    margin: 5vh auto;
+    max-width: 460px;
+    width: 90%;
+    padding: 28px 26px;
+    box-shadow: var(--shadow-md);
+    border: 1px solid rgba(76, 154, 255, 0.2);
+    backdrop-filter: blur(2px);
+    transition: all 0.25s;
+  }
+
+  #configForm h3 {
+    font-size: 1.6rem;
+    font-weight: 600;
+    margin-bottom: 20px;
+    background: linear-gradient(120deg, #fff, var(--accent));
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+    letter-spacing: -0.3px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .input-group {
+    margin-bottom: 18px;
+    position: relative;
+  }
+
+  .input-group label {
+    display: block;
+    margin-bottom: 6px;
+    font-size: 0.8rem;
+    font-weight: 500;
+    color: var(--text-secondary);
+    letter-spacing: 0.3px;
+  }
+
+  
+  .input-wrapper {
+    position: relative;
+    display: flex;
+    align-items: center;
+  }
+
+  .input-wrapper input {
+    width: 100%;
+    padding: 12px 36px 12px 14px;
+    background: var(--bg-primary);
+    border: 1px solid var(--border);
+    color: var(--text-primary);
+    border-radius: var(--radius-md);
+    font-size: 0.9rem;
+    transition: 0.2s;
+    outline: none;
+  }
+
+  .input-wrapper input:focus {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-glow);
+  }
+
+  
+  .clear-btn {
+    position: absolute;
+    right: 10px;
+    top: 50%;
+    transform: translateY(-50%);
+    background: rgba(120, 120, 140, 0.6);
+    border: none;
+    border-radius: 50%;
+    width: 22px;
+    height: 22px;
+    font-size: 14px;
+    font-weight: bold;
+    display: none;  
+    align-items: center;
+    justify-content: center;
+    color: #e0e0e0;
+    cursor: pointer;
+    padding: 0;
+    transition: all 0.2s;
+    backdrop-filter: blur(2px);
+  }
+
+  .clear-btn:hover {
+    background: var(--error);
+    color: white;
+    transform: translateY(-50%) scale(1.05);
+    box-shadow: none;
+  }
+
+  
+  .clear-btn.visible {
+    display: flex;
+  }
+
+  
+  .connect-wrapper {
+    display: flex;
+    justify-content: center;
+    margin-top: 20px;
+  }
+
+  .connect-btn {
+    background: linear-gradient(95deg, var(--accent), #3a7ad4);
+    border: none;
+    padding: 12px 28px;
+    font-size: 1rem;
+    font-weight: 600;
+    border-radius: 40px;
+    color: white;
+    box-shadow: 0 4px 12px rgba(76, 154, 255, 0.3);
+    width: auto;
+    min-width: 160px;
+    transition: all 0.2s;
+    cursor: pointer;
+  }
+
+  .connect-btn:hover {
+    background: linear-gradient(95deg, #3e8ae8, #2f68bb);
+    transform: translateY(-2px);
+    box-shadow: 0 8px 18px rgba(76, 154, 255, 0.4);
+  }
+
+  
+  #screen {
+    flex: 1;
+    overflow: auto;
+    background: radial-gradient(circle at 20% 30%, #121418, #030507);
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    padding: 20px;
+    transition: all 0.2s;
+  }
+
+  canvas {
+    background: #000;
+    border-radius: 12px;
+    box-shadow: 0 12px 28px rgba(0, 0, 0, 0.5);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    transition: box-shadow 0.2s;
+    cursor: crosshair;
+  }
+
+  canvas:focus {
+    outline: 2px solid var(--accent);
+    outline-offset: 4px;
+  }
+
+  
+  #log {
+    background: rgba(6, 8, 12, 0.96);
+    backdrop-filter: blur(8px);
+    color: #a6ffa6;
+    font-size: 11px;
+    padding: 8px 16px;
+    max-height: 180px;
+    overflow-y: auto;
+    font-family: 'Fira Code', 'JetBrains Mono', monospace;
+    border-top: 1px solid var(--border);
+    display: none;
+    transition: 0.2s;
+    scroll-behavior: smooth;
+  }
+
+  #log div {
+    border-bottom: 1px solid rgba(76, 154, 255, 0.1);
+    padding: 5px 0;
+    font-family: monospace;
+    font-size: 11px;
+  }
+
+  
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: var(--bg-primary);
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background: var(--text-muted);
+    border-radius: 8px;
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background: var(--accent);
+  }
+
+  
+  @media (max-width: 560px) {
+    #toolbar {
+      padding: 8px 12px;
+      gap: 8px;
+    }
+    .toolbar-brand {
+      font-size: 0.8rem;
+      padding-right: 8px;
+    }
+    button {
+      padding: 4px 12px;
+      font-size: 0.7rem;
+    }
+    .toolbar-buttons {
+      gap: 6px;
+    }
+    .clear-btn {
+      width: 20px;
+      height: 20px;
+      font-size: 12px;
+    }
+  }
+</style>
+</head>
+<body>
+
+<div id="toolbar">
+  <div class="toolbar-brand">RDP Web Gateway</div>
+  <div id="status">未连接</div>
+  <div class="net-stats" id="netStats">
+    <span class="net-stat-item"><span class="net-stat-label">延迟</span><span class="net-stat-value" id="netRtt">--ms</span></span>
+    <span class="net-stat-item"><span class="net-stat-label">↓</span><span class="net-stat-value" id="netRx">--KB/s</span></span>
+    <span class="net-stat-item"><span class="net-stat-label">↑</span><span class="net-stat-value" id="netTx">--KB/s</span></span>
+    <span class="net-stat-item"><span class="net-stat-label">帧</span><span class="net-stat-value" id="netFps">--fps</span></span>
+  </div>
+  <div class="toolbar-buttons">
+    <button id="btnCad" style="display:none;">🔒 Ctrl+Alt+Del</button>
+    <button id="btnLog" style="display:none;">📋 日志</button>
+    <button id="btnDisconnect" style="display:none;">⛔ 断开</button>
+  </div>
+</div>
+
+<div id="configForm">
+  <h3>🔐 远程会话</h3>
+  <div class="input-group">
+    <label>🌐 服务器地址</label>
+    <div class="input-wrapper">
+      <input type="text" id="inpHost" value="" placeholder="IP 或 主机名">
+      <button class="clear-btn" data-target="inpHost" type="button" aria-label="清除">✕</button>
+    </div>
+  </div>
+  <div class="input-group">
+    <label>🔌 端口</label>
+    <div class="input-wrapper">
+      <input type="number" id="inpPort" value="3389" placeholder="端口号">
+      <button class="clear-btn" data-target="inpPort" type="button" aria-label="清除">✕</button>
+    </div>
+  </div>
+  <div class="input-group">
+    <label>👤 用户名</label>
+    <div class="input-wrapper">
+      <input type="text" id="inpUser" value="" placeholder="domain\\user 或 user@domain">
+      <button class="clear-btn" data-target="inpUser" type="button" aria-label="清除">✕</button>
+    </div>
+  </div>
+  <div class="input-group">
+    <label>🔑 密码</label>
+    <div class="input-wrapper">
+      <input type="password" id="inpPass" value="" placeholder="●●●●●●●●">
+      <button class="clear-btn" data-target="inpPass" type="button" aria-label="清除">✕</button>
+    </div>
+    <div style="margin-top:8px; display:flex; align-items:center; gap:6px; font-size:0.8rem; color:var(--text-secondary);">
+      <input type="checkbox" id="chkRemember" style="cursor:pointer;">
+      <label for="chkRemember" style="cursor:pointer; margin:0; font-size:0.8rem;">记住密码（本机浏览器）</label>
+    </div>
+  </div>
+  <div class="input-group">
+    <label>🖥️ 远程桌面分辨率</label>
+    <div class="input-wrapper">
+      <select id="inpRes" style="flex:1; padding:12px 14px; background:var(--bg-primary); color:var(--text-primary); border:1px solid var(--border); border-radius:10px; outline:none; font-size:0.92rem; cursor:pointer;">
+        <option value="1280x720">1280 × 720 (HD)</option>
+        <option value="1366x768">1366 × 768 (XGA)</option>
+        <option value="1600x900">1600 × 900 (HD+)</option>
+        <option value="1920x1080" selected>1920 × 1080 (Full HD)</option>
+        <option value="2560x1440">2560 × 1440 (2K)</option>
+        <option value="3840x2160">3840 × 2160 (4K)</option>
+      </select>
+    </div>
+  </div>
+  <div class="input-group">
+    <label>🎛️ 图像编码 &amp; 压缩</label>
+    <div class="input-wrapper" style="display:flex; gap:8px; align-items:center;">
+      <select id="inpCodec" style="flex:0.9; padding:12px 14px; background:var(--bg-primary); color:var(--text-primary); border:1px solid var(--border); border-radius:10px; outline:none; font-size:0.92rem; cursor:pointer;">
+        <option value="webp-lossless">WebP 无损 (原 Rust 默认)</option>
+        <option value="webp" selected>WebP 有损 (小体积, 推荐)</option>
+        <option value="jpeg">JPEG (小体积)</option>
+        <option value="png">PNG 无损</option>
+      </select>
+      <div style="flex:1.1; display:flex; gap:8px; align-items:center;">
+        <span style="font-size:0.78rem; color:var(--text-secondary); white-space:nowrap;">质量</span>
+        <input type="range" id="inpQuality" min="10" max="100" step="5" value="90" style="flex:1; accent-color:var(--accent);">
+        <span id="qualityVal" style="font-size:0.85rem; color:var(--text-primary); min-width:2.2em; text-align:right;">90</span>
+      </div>
+    </div>
+  </div>
+  <div class="connect-wrapper">
+    <button class="connect-btn" id="connectBtn">🚀 建立连接</button>
+  </div>
+</div>
+
+<div id="screen" style="display:none;">
+  <canvas id="canvas" tabindex="0" width="800" height="600"></canvas>
+</div>
+<div id="log"></div>
+
+<script>
+
+  const AES_KEY_B64 = '__AES_KEY_B64__';
+
+
+
+  const SBOX = [
+  0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
+  0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
+  0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
+  0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
+  0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,
+  0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
+  0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,
+  0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,
+  0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
+  0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,
+  0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,
+  0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
+  0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,
+  0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,
+  0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
+  0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16
+  ];
+  const RCON = [0x01,0x02,0x04,0x08,0x10,0x20,0x40,0x18,0x30,0x60,0xc0,0x1b,0x36,0x6c];
+
+  function subWord(w) {
+    return ((SBOX[(w>>>24)&0xff]<<24) | (SBOX[(w>>>16)&0xff]<<16) |
+            (SBOX[(w>>>8)&0xff]<<8) | SBOX[w&0xff]) >>> 0;
+  }
+  function rotWord(w) { return ((w<<8) | (w>>>24)) >>> 0; }
+  function expandKey(key) {
+    const w = new Uint32Array(60);
+    for (let i = 0; i < 8; i++) {
+      w[i] = ((key[i*4]<<24) | (key[i*4+1]<<16) | (key[i*4+2]<<8) | key[i*4+3]) >>> 0;
+    }
+    for (let i = 8; i < 60; i++) {
+      let t = w[i-1];
+      if (i % 8 === 0) t = (subWord(rotWord(t)) ^ (RCON[i/8-1]<<24)) >>> 0;
+      else if (i % 8 === 4) t = subWord(t);
+      w[i] = (w[i-8] ^ t) >>> 0;
+    }
+    return w;
+  }
+  function xtime(a) { return ((a<<1) ^ (a & 0x80 ? 0x1b : 0)) & 0xff; }
+  function addRoundKey(s, w, r) {
+    for (let c = 0; c < 4; c++) {
+      const k = w[r*4+c];
+      s[c*4]   ^= (k>>>24)&0xff;
+      s[c*4+1] ^= (k>>>16)&0xff;
+      s[c*4+2] ^= (k>>>8)&0xff;
+      s[c*4+3] ^= k&0xff;
+    }
+  }
+  function encryptBlock(w, input) {
+    const s = new Uint8Array(input);
+    addRoundKey(s, w, 0);
+    for (let r = 1; r < 14; r++) {
+      for (let i = 0; i < 16; i++) s[i] = SBOX[s[i]];
+
+      let t = s[1]; s[1]=s[5]; s[5]=s[9]; s[9]=s[13]; s[13]=t;
+      t = s[2]; s[2]=s[10]; s[10]=t; t = s[6]; s[6]=s[14]; s[14]=t;
+      t = s[15]; s[15]=s[11]; s[11]=s[7]; s[7]=s[3]; s[3]=t;
+      for (let c = 0; c < 4; c++) {
+        const i = c*4, a0=s[i], a1=s[i+1], a2=s[i+2], a3=s[i+3];
+        const x = a0^a1^a2^a3;
+        s[i]   = a0^x^xtime(a0^a1);
+        s[i+1] = a1^x^xtime(a1^a2);
+        s[i+2] = a2^x^xtime(a2^a3);
+        s[i+3] = a3^x^xtime(a3^a0);
+      }
+      addRoundKey(s, w, r);
+    }
+    for (let i = 0; i < 16; i++) s[i] = SBOX[s[i]];
+    let t = s[1]; s[1]=s[5]; s[5]=s[9]; s[9]=s[13]; s[13]=t;
+    t = s[2]; s[2]=s[10]; s[10]=t; t = s[6]; s[6]=s[14]; s[14]=t;
+    t = s[15]; s[15]=s[11]; s[11]=s[7]; s[7]=s[3]; s[3]=t;
+    addRoundKey(s, w, 14);
+    return s;
+  }
+  function inc32(c) { for (let i = 15; i >= 12; i--) { c[i] = (c[i]+1) & 0xff; if (c[i]) break; } }
+  function gfMul(x, y) {
+    const z = new Uint8Array(16), v = new Uint8Array(y);
+    for (let i = 0; i < 128; i++) {
+      if (x[i>>3] & (0x80 >> (i&7))) for (let j = 0; j < 16; j++) z[j] ^= v[j];
+      const lsb = v[15] & 1;
+      for (let j = 15; j > 0; j--) v[j] = (v[j]>>1) | ((v[j-1]&1)<<7);
+      v[0] >>= 1;
+      if (lsb) v[0] ^= 0xe1;
+    }
+    return z;
+  }
+  function gctr(w, icb, data) {
+    const out = new Uint8Array(data.length), ctr = new Uint8Array(icb);
+    for (let pos = 0; pos < data.length; pos += 16) {
+      const stream = encryptBlock(w, ctr);
+      const n = Math.min(16, data.length - pos);
+      for (let i = 0; i < n; i++) out[pos+i] = data[pos+i] ^ stream[i];
+      inc32(ctr);
+    }
+    return out;
+  }
+
+  function aesGcmEncrypt(keyBytes, nonce, plaintext) {
+    const w = expandKey(keyBytes);
+    const H = encryptBlock(w, new Uint8Array(16));
+    const J0 = new Uint8Array(16);
+    J0.set(nonce, 0); J0[15] = 1;
+    const ctrStart = new Uint8Array(J0); inc32(ctrStart);
+    const cipher = gctr(w, ctrStart, plaintext);
+    let s = new Uint8Array(16);
+    for (let i = 0; i < cipher.length; i += 16) {
+      for (let j = 0; j < 16; j++) s[j] ^= cipher[i+j] || 0;
+      s = gfMul(s, H);
+    }
+    const lenBlock = new Uint8Array(16);
+    let bits = BigInt(cipher.length) * 8n;
+    for (let i = 15; i >= 8; i--) { lenBlock[i] = Number(bits & 0xffn); bits >>= 8n; }
+    for (let j = 0; j < 16; j++) s[j] ^= lenBlock[j];
+    s = gfMul(s, H);
+    const tag = gctr(w, J0, s).subarray(0, 16);
+    const out = new Uint8Array(12 + cipher.length + 16);
+    out.set(nonce, 0); out.set(cipher, 12); out.set(tag, 12 + cipher.length);
+    return out;
+  }
+
+  function encryptCredentials(creds) {
+    const keyBytes = Uint8Array.from(atob(AES_KEY_B64), c => c.charCodeAt(0));
+    const nonce = new Uint8Array(12);
+    if (globalThis.crypto && crypto.getRandomValues) crypto.getRandomValues(nonce);
+    else for (let i = 0; i < 12; i++) nonce[i] = Math.floor(Math.random() * 256);
+    const data = new TextEncoder().encode(JSON.stringify(creds));
+    const out = aesGcmEncrypt(keyBytes, nonce, data);
+    let bin = '';
+    for (let i = 0; i < out.length; i++) bin += String.fromCharCode(out[i]);
+    return btoa(bin);
+  }
+
+  (function(){
+    const canvas = document.getElementById('canvas');
+    const ctx = canvas.getContext('2d');
+    const statusSpan = document.getElementById('status');
+    const logDiv = document.getElementById('log');
+    const configFormDiv = document.getElementById('configForm');
+    const screenDiv = document.getElementById('screen');
+    const btnCad = document.getElementById('btnCad');
+    const btnLog = document.getElementById('btnLog');
+    const btnDisconnect = document.getElementById('btnDisconnect');
+    const connectBtn = document.getElementById('connectBtn');
+
+    let ws = null;
+    let connected = false;
+    let desktopWidth = 0;
+    let desktopHeight = 0;
+    let pendingBitmap = null;
+    let pingInterval = null;
+
+
+    let netBytesRx = 0;
+    let netBytesTx = 0;
+    let netFrameCount = 0;
+    let netRtt = 0;
+    let netStatsInterval = null;
+    let _netPrevRx = 0, _netPrevTx = 0, _netPrevFrames = 0;
+    let _frameBucketTs = 0;
+    const FRAME_BUCKET_MS = 16;
+    const netStatsEl = document.getElementById('netStats');
+    const netRttEl = document.getElementById('netRtt');
+    const netRxEl = document.getElementById('netRx');
+    const netTxEl = document.getElementById('netTx');
+    const netFpsEl = document.getElementById('netFps');
+
+    function resetNetStats() {
+      netBytesRx = 0; netBytesTx = 0; netFrameCount = 0; netRtt = 0;
+      _netPrevRx = 0; _netPrevTx = 0; _netPrevFrames = 0; _frameBucketTs = 0;
+      if (netStatsInterval) { clearInterval(netStatsInterval); netStatsInterval = null; }
+      netStatsEl.classList.remove('active');
+      updateNetDisplay();
+    }
+
+    function startNetStats() {
+      netBytesRx = 0; netBytesTx = 0; netFrameCount = 0; netRtt = 0;
+      _netPrevRx = 0; _netPrevTx = 0; _netPrevFrames = 0; _frameBucketTs = 0;
+      netStatsEl.classList.add('active');
+      updateNetDisplay();
+
+      netStatsInterval = setInterval(() => {
+        const rxRate = netBytesRx - _netPrevRx;
+        const txRate = netBytesTx - _netPrevTx;
+        const fps = netFrameCount - _netPrevFrames;
+        _netPrevRx = netBytesRx;
+        _netPrevTx = netBytesTx;
+        _netPrevFrames = netFrameCount;
+
+        const savedRx = netBytesRx, savedTx = netBytesTx, savedFps = netFrameCount;
+        netBytesRx = rxRate; netBytesTx = txRate; netFrameCount = fps;
+        updateNetDisplay();
+        netBytesRx = savedRx; netBytesTx = savedTx; netFrameCount = savedFps;
+      }, 1000);
+    }
+
+    function updateNetDisplay() {
+      netRttEl.textContent = netRtt > 0 ? netRtt + 'ms' : '--ms';
+      netRttEl.className = 'net-stat-value' + (netRtt > 200 ? ' error' : netRtt > 80 ? ' warn' : '');
+      netRxEl.textContent = (netBytesRx / 1024).toFixed(1) + 'KB/s';
+      netTxEl.textContent = (netBytesTx / 1024).toFixed(1) + 'KB/s';
+      netFpsEl.textContent = netFrameCount + 'fps';
+      netRxEl.className = 'net-stat-value' + (netFrameCount === 0 ? ' warn' : '');
+    }
+
+    function addLog(msg, isError = false) {
+      const entry = document.createElement('div');
+      const time = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+      entry.textContent = `[${time}] ${msg}`;
+      if (isError) entry.style.color = '#ff9e7a';
+      else entry.style.color = '#b3ffcf';
+      logDiv.appendChild(entry);
+      entry.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      if (logDiv.style.display === 'block') {
+        logDiv.scrollTop = logDiv.scrollHeight;
+      }
+    }
+
+    function updateStatus(text, type = 'info') {
+      statusSpan.textContent = text;
+      statusSpan.style.color = 
+        type === 'error' ? 'var(--error)' : 
+        type === 'success' ? 'var(--success)' : 
+        type === 'warn' ? 'var(--warning)' : 'var(--text-secondary)';
+      if (type === 'success') statusSpan.style.borderLeft = `3px solid var(--success)`;
+      else statusSpan.style.borderLeft = 'none';
+    }
+
+    function setUIMode(connectedFlag) {
+      if (connectedFlag) {
+        configFormDiv.style.display = 'none';
+        screenDiv.style.display = 'flex';
+        btnCad.style.display = 'inline-flex';
+        btnLog.style.display = 'inline-flex';
+        btnDisconnect.style.display = 'inline-flex';
+        setTimeout(() => canvas.focus(), 200);
+      } else {
+        configFormDiv.style.display = 'block';
+        screenDiv.style.display = 'none';
+        btnCad.style.display = 'none';
+        btnLog.style.display = 'none';
+        btnDisconnect.style.display = 'none';
+        if (canvas) {
+          ctx.clearRect(0, 0, canvas.width, canvas.height);
+        }
+      }
+    }
+
+    function resetConnection() {
+      if (pingInterval) {
+        clearInterval(pingInterval);
+        pingInterval = null;
+      }
+      if (ws) {
+        try { ws.close(); } catch(e) {}
+        ws = null;
+      }
+      connected = false;
+      desktopWidth = 0;
+      desktopHeight = 0;
+      pendingBitmap = null;
+    }
+
+    function sendInput(data) {
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        if (connected) addLog('⚠️ 连接已丢失，无法发送输入', true);
+        return false;
+      }
+      try {
+        const s = JSON.stringify(data);
+        netBytesTx += s.length;
+        ws.send(s);
+        return true;
+      } catch(e) {
+        addLog(`发送失败: ${e.message}`, true);
+        return false;
+      }
+    }
+
+    function fitCanvasToViewport() {
+      if (!canvas.width || !canvas.height) return;
+
+      const padH = 40;
+      const padW = 40;
+      const availW = window.innerWidth - padW;
+      const availH = window.innerHeight - padH;
+      const ratio = Math.min(availW / canvas.width, availH / canvas.height, 1.0);
+      canvas.style.width = Math.floor(canvas.width * ratio) + 'px';
+      canvas.style.height = Math.floor(canvas.height * ratio) + 'px';
+    }
+
+    window.addEventListener('resize', () => {
+      if (canvas.width > 0 && screenDiv.style.display !== 'none') fitCanvasToViewport();
+    });
+
+    function getCanvasCoords(e) {
+      const rect = canvas.getBoundingClientRect();
+      const scaleX = canvas.width / rect.width;
+      const scaleY = canvas.height / rect.height;
+      let x = (e.clientX - rect.left) * scaleX;
+      let y = (e.clientY - rect.top) * scaleY;
+      return { x: Math.max(0, Math.min(canvas.width, Math.round(x))), y: Math.max(0, Math.min(canvas.height, Math.round(y))) };
+    }
+
+
+
+    const MSG_BLOB = 0x424F5042;
+    const CODEC_WEBP = 1, CODEC_JPEG = 3;
+
+    function handleRustBitmap(blob) {
+      if (!window._bitmapHits) window._bitmapHits = { total: 0, magicOk: 0, magicBad: 0, plen: 0, onload: 0, onerror: 0, err: [] };
+      window._bitmapHits.total++;
+      netBytesRx += blob.size;
+
+      const now = performance.now();
+      if (now - _frameBucketTs >= FRAME_BUCKET_MS) {
+        _frameBucketTs = now;
+        netFrameCount++;
+      }
+
+      blob.slice(0, 32).arrayBuffer().then(headerBuf => {
+        const dv = new DataView(headerBuf);
+        if (dv.byteLength < 32) { console.warn('[handleRustBitmap] header too small:', dv.byteLength); return; }
+        const magic = dv.getUint32(0, true);
+        if (magic !== MSG_BLOB) {
+          window._bitmapHits.magicBad++;
+          if (window._bitmapHits.magicBad <= 3) console.warn('[bitmap] magic mismatch! got=0x'+magic.toString(16)+' size='+blob.size);
+          return;
+        }
+        window._bitmapHits.magicOk++;
+        const x = dv.getUint32(4, true);
+        const y = dv.getUint32(8, true);
+        const w = dv.getUint32(12, true);
+        const h = dv.getUint32(16, true);
+        const codec = dv.getUint32(20, true);
+        const plen = dv.getUint32(24, true);
+        const reserved = dv.getUint32(28, true);
+        window._bitmapHits.plen += plen;
+        if (window._bitmapHits.total <= 3) console.log(`[bitmap #${window._bitmapHits.total}] magic=0x${magic.toString(16)} size=${blob.size} x=${x} y=${y} w=${w} h=${h} codec=${codec} plen=${plen} rsrv=${reserved}`);
+        if (plen === 0) { console.warn('[bitmap] plen=0!'); return; }
+        if (blob.size < 32 + plen) { console.warn('[bitmap] blob.size='+blob.size+' < 32+plen='+(32+plen)); return; }
+        const mime = codec === CODEC_WEBP ? 'image/webp' : 'image/jpeg';
+        const payload = blob.slice(32, 32 + plen, mime);
+
+        const url = URL.createObjectURL(payload);
+        const img = new Image();
+        img.onload = function() {
+          window._bitmapHits.onload++;
+          ctx.drawImage(img, x, y, w, h);
+          URL.revokeObjectURL(url);
+        };
+        img.onerror = (ev) => {
+          window._bitmapHits.onerror++;
+          if (window._bitmapHits.onerror <= 5) {
+            window._bitmapHits.err.push({codec, plen, size: blob.size});
+            console.error(`[bitmap ONERROR #${window._bitmapHits.onerror}] codec=${codec} plen=${plen} blobSize=${blob.size} expected=${32+plen}`, ev?.message || ev);
+          }
+          URL.revokeObjectURL(url);
+        };
+        img.src = url;
+      }).catch(e => console.error('[handleRustBitmap] slice error:', e));
+    }
+
+    function connect() {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        addLog('已有活动连接，先断开再重连');
+        disconnect();
+      }
+
+      const host = document.getElementById('inpHost').value.trim();
+      const port = document.getElementById('inpPort').value.trim();
+      const user = document.getElementById('inpUser').value.trim();
+      const pass = document.getElementById('inpPass').value;
+
+      if (!host || !port || !user || !pass) {
+        addLog('❌ 请完整填写服务器、端口、用户名及密码', true);
+        updateStatus('参数缺失', 'error');
+        return;
+      }
+
+
+      const resStr = document.getElementById('inpRes').value;
+      const codecVal = document.getElementById('inpCodec').value;
+      const qualityVal = document.getElementById('inpQuality').value;
+      try {
+        const remember = document.getElementById('chkRemember')?.checked !== false;
+        localStorage.setItem('rdp_host', host);
+        localStorage.setItem('rdp_port', port);
+        localStorage.setItem('rdp_user', user);
+        if (remember) {
+          localStorage.setItem('rdp_pass', pass);
+        } else {
+          localStorage.removeItem('rdp_pass');
+        }
+        localStorage.setItem('rdp_remember', remember ? '1' : '0');
+        localStorage.setItem('rdp_res', resStr);
+        localStorage.setItem('rdp_codec', codecVal);
+        localStorage.setItem('rdp_quality', qualityVal);
+      } catch(e) {}
+
+      resetConnection();
+      setUIMode(false);
+      updateStatus(`连接中 ${host}:${port} ...`, 'warn');
+      configFormDiv.style.display = 'none';
+      screenDiv.style.display = 'flex';
+      btnCad.style.display = 'none';
+      btnLog.style.display = 'none';
+      btnDisconnect.style.display = 'none';
+
+      let pathPrefix = window.location.pathname;
+      if (pathPrefix.endsWith('/')) {
+        pathPrefix = pathPrefix.slice(0, -1);
+      }
+      
+      let proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const [resW, resH] = resStr.split('x').map(Number);
+
+
+      const wsUrl = `${proto}//${location.host}${pathPrefix}/ws?w=${resW}&h=${resH}&codec=${encodeURIComponent(codecVal)}&quality=${qualityVal}`;
+
+      addLog(`🎛️ 编码: ${codecVal} quality=${qualityVal}`);
+      addLog(`🔐 凭据已加密，将通过首帧发送`);
+      ws = new WebSocket(wsUrl);
+      ws.binaryType = 'arraybuffer';
+
+      ws.onopen = async function() {
+
+        try {
+          const payload = await encryptCredentials({host: host, port: Number(port), user: user, pass: pass});
+          ws.send(JSON.stringify({type: 'auth', payload: payload}));
+        } catch(e) {
+          addLog(`❌ 凭据加密失败: ${e.message || e}`, true);
+          ws.close();
+          return;
+        }
+        addLog(`🔌 WebSocket 已连接, 正在建立 RDP 会话 (${host}:${port})`);
+        updateStatus('等待桌面就绪...', 'warn');
+        startNetStats();
+        if (pingInterval) clearInterval(pingInterval);
+        pingInterval = setInterval(() => {
+          if (ws && ws.readyState === WebSocket.OPEN) {
+            const s = JSON.stringify({type: 'ping', t: Date.now()});
+            netBytesTx += s.length;
+            ws.send(s);
+            }
+          }, 3000);
+          setInterval(updateNetDisplay, 1000);
+        };
+      
+        ws.onmessage = function(event) {
+          const type = typeof event.data;
+          const size = event.data ? (event.data.byteLength ?? event.data.size ?? event.data.length ?? '?') : 'null';
+          window.__wsMsgCount = (window.__wsMsgCount || 0) + 1;
+          window.__wsBinaryCount = (typeof event.data !== 'string') ? (window.__wsBinaryCount || 0) + 1 : (window.__wsBinaryCount || 0);
+          console.log(`[WS MSG #${window.__wsMsgCount}] type=${type} size=${size} data=${event.data?.constructor?.name}`);
+          if (window.__wsMsgCount <= 5 || window.__wsMsgCount % 500 === 0) {
+            const el = document.getElementById('log');
+            if (el) el.innerHTML += `<div>[DEBUG] msg#${window.__wsMsgCount} type=${type} bin=${window.__wsBinaryCount} size=${size}</div>`;
+          }
+          if (typeof event.data === 'string') {
+            netBytesRx += event.data.length;
+            try {
+              const msg = JSON.parse(event.data);
+              if (msg.type === 'pong') {
+                if (msg.t) netRtt = Date.now() - msg.t;
+              }
+              else if (msg.type === 'status') {
+                updateStatus(msg.msg, msg.msg.includes('错误') ? 'error' : (msg.msg.includes('已连接') || msg.msg.includes('就绪') ? 'success' : 'info'));
+                addLog(`📡 ${msg.msg}`);
+                if (msg.msg === 'RDP 已连接' || msg.msg === '桌面已就绪' || (msg.msg && msg.msg.includes('桌面'))) {
+                  if (!connected) {
+                    connected = true;
+                    setUIMode(true);
+                    updateStatus('已连接 · 会话活跃', 'success');
+                    addLog('✅ 远程桌面已就绪，可以操作鼠标键盘');
+                  }
+                } else if (msg.msg && msg.msg.includes('错误')) {
+                  addLog(`服务端错误: ${msg.msg}`, true);
+                  disconnect();
+                }
+              } 
+              else if (msg.type === 'error') {
+                addLog(`❌ 服务器错误: ${msg.msg}`, true);
+                updateStatus(`错误: ${msg.msg}`, 'error');
+                setTimeout(() => disconnect(), 800);
+              }
+              else if (msg.type === 'bitmap') {
+                pendingBitmap = { x: msg.x, y: msg.y, w: msg.w, h: msg.h };
+              }
+              else if (msg.type === 'desktop_size') {
+                desktopWidth = msg.w;
+                desktopHeight = msg.h;
+                canvas.width = desktopWidth;
+                canvas.height = desktopHeight;
+                fitCanvasToViewport();
+                addLog(`🖥️ 远程桌面分辨率: ${desktopWidth} x ${desktopHeight} (自适应容器)`);
+                ctx.fillStyle = '#000000';
+                ctx.fillRect(0, 0, canvas.width, canvas.height);
+              }
+            } catch(e) {
+              addLog(`解析消息异常: ${e.message}`, true);
+            }
+          } 
+          else if (event.data instanceof Blob) {
+            handleRustBitmap(event.data);
+          }
+          else if (event.data instanceof ArrayBuffer || ArrayBuffer.isView(event.data)) {
+            const blob = new Blob([event.data]);
+            handleRustBitmap(blob);
+          }
+        };
+
+        ws.onclose = function(ev) {
+          addLog(`🔴 连接关闭: code=${ev.code} reason=${ev.reason || '无'}`);
+          if (connected) updateStatus('连接已断开', 'error');
+          else updateStatus('连接失败', 'error');
+          connected = false;
+          if (pingInterval) { clearInterval(pingInterval); pingInterval = null; }
+          resetNetStats();
+          setUIMode(false);
+          pendingBitmap = null;
+          desktopWidth = 0;
+          desktopHeight = 0;
+        };
+        
+        ws.onerror = function() {
+          addLog(`WebSocket 错误`, true);
+          updateStatus('连接错误', 'error');
+        };
+    }
+    
+    function disconnect() {
+      if (ws) {
+        try { ws.close(1000, "用户主动断开"); } catch(e) {}
+        ws = null;
+      }
+      if (pingInterval) {
+        clearInterval(pingInterval);
+        pingInterval = null;
+      }
+      resetNetStats();
+      connected = false;
+      setUIMode(false);
+      updateStatus('未连接', 'info');
+      addLog('已主动断开远程会话');
+      pendingBitmap = null;
+    }
+    
+    function sendCtrlAltDel() {
+      if (!connected || !ws || ws.readyState !== WebSocket.OPEN) {
+        addLog('未连接，无法发送 Ctrl+Alt+Del', true);
+        return;
+      }
+      sendInput({type:'special', cmd:'ctrraltdel'});
+      addLog('⌨️ 已发送 Ctrl+Alt+Del 指令');
+    }
+    
+    function toggleLog() {
+      if (logDiv.style.display === 'none' || getComputedStyle(logDiv).display === 'none') {
+        logDiv.style.display = 'block';
+        btnLog.innerHTML = '📄 隐藏日志';
+        logDiv.scrollTop = logDiv.scrollHeight;
+      } else {
+        logDiv.style.display = 'none';
+        btnLog.innerHTML = '📋 日志';
+      }
+    }
+    
+    function updateClearButtonVisibility(inputElement, clearBtn) {
+      if (!inputElement || !clearBtn) return;
+      const hasValue = inputElement.value.trim().length > 0;
+      if (hasValue) {
+        clearBtn.classList.add('visible');
+      } else {
+        clearBtn.classList.remove('visible');
+      }
+    }
+    
+    function initClearButtons() {
+      const clearBtns = document.querySelectorAll('.clear-btn');
+      clearBtns.forEach(btn => {
+        const targetId = btn.getAttribute('data-target');
+        if (targetId) {
+          const targetInput = document.getElementById(targetId);
+          if (targetInput) {
+            updateClearButtonVisibility(targetInput, btn);
+            targetInput.addEventListener('input', function() {
+              updateClearButtonVisibility(targetInput, btn);
+            });
+            btn.addEventListener('click', (e) => {
+              e.stopPropagation();
+              if (targetInput) {
+                targetInput.value = '';
+                updateClearButtonVisibility(targetInput, btn);
+                targetInput.focus();
+                const inputEvent = new Event('input', { bubbles: true });
+                targetInput.dispatchEvent(inputEvent);
+              }
+            });
+          }
+        }
+      });
+    }
+    
+    function attachCanvasEvents() {
+      if (!canvas) return;
+      canvas.addEventListener('keydown', (e) => {
+        if (!connected) return;
+        e.preventDefault();
+        sendInput({type: 'keydown', code: e.code, key: e.key});
+      });
+      canvas.addEventListener('keyup', (e) => {
+        if (!connected) return;
+        e.preventDefault();
+        sendInput({type: 'keyup', code: e.code, key: e.key});
+      });
+      canvas.addEventListener('mousedown', (e) => {
+        if (!connected) return;
+        e.preventDefault();
+        canvas.focus();
+        const pos = getCanvasCoords(e);
+        sendInput({type: 'mousedown', x: pos.x, y: pos.y, button: e.button});
+      });
+      canvas.addEventListener('mouseup', (e) => {
+        if (!connected) return;
+        e.preventDefault();
+        const pos = getCanvasCoords(e);
+        sendInput({type: 'mouseup', x: pos.x, y: pos.y, button: e.button});
+      });
+      canvas.addEventListener('mousemove', (e) => {
+        if (!connected) return;
+        e.preventDefault();
+        const pos = getCanvasCoords(e);
+        sendInput({type: 'mousemove', x: pos.x, y: pos.y});
+      });
+      canvas.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        return false;
+      });
+      canvas.addEventListener('wheel', (e) => {
+        if (!connected) return;
+        e.preventDefault();
+        const pos = getCanvasCoords(e);
+
+        sendInput({type: 'wheel', wheel: Math.round(e.deltaY), x: pos.x, y: pos.y});
+      }, { passive: false });
+    }
+    
+    window.connect = connect;
+    window.disconnect = disconnect;
+    window.sendCtrlAltDel = sendCtrlAltDel;
+    window.toggleLog = toggleLog;
+    
+    if (connectBtn) connectBtn.onclick = connect;
+    if (btnCad) btnCad.onclick = sendCtrlAltDel;
+    if (btnLog) btnLog.onclick = toggleLog;
+    if (btnDisconnect) btnDisconnect.onclick = disconnect;
+    
+    function restoreSavedConfig() {
+      try {
+        const host = localStorage.getItem('rdp_host');
+        const port = localStorage.getItem('rdp_port');
+        const user = localStorage.getItem('rdp_user');
+        const pass = localStorage.getItem('rdp_pass');
+        const remember = localStorage.getItem('rdp_remember') !== '0';
+        if (host) document.getElementById('inpHost').value = host;
+        if (port) document.getElementById('inpPort').value = port;
+        if (user) document.getElementById('inpUser').value = user;
+        if (remember && pass) {
+          document.getElementById('inpPass').value = pass;
+        }
+        const chk = document.getElementById('chkRemember');
+        if (chk) chk.checked = remember;
+        const savedRes = localStorage.getItem('rdp_res');
+        const resSel = document.getElementById('inpRes');
+        if (savedRes && resSel) {
+          const found = Array.from(resSel.options).some(o => o.value === savedRes);
+          if (found) resSel.value = savedRes;
+        }
+
+        const savedCodec = localStorage.getItem('rdp_codec');
+        const codecSel = document.getElementById('inpCodec');
+        if (savedCodec && codecSel) {
+          const found = Array.from(codecSel.options).some(o => o.value === savedCodec);
+          if (found) codecSel.value = savedCodec;
+        }
+
+        const savedQuality = localStorage.getItem('rdp_quality');
+        const qualityInp = document.getElementById('inpQuality');
+        const qualityVal = document.getElementById('qualityVal');
+        if (savedQuality && qualityInp) {
+          qualityInp.value = savedQuality;
+          if (qualityVal) qualityVal.textContent = savedQuality;
+        }
+        if (host || user) {
+          addLog('📝 已恢复上次填写的连接信息');
+        }
+      } catch(e) {}
+    }
+
+
+    const qualityInp = document.getElementById('inpQuality');
+    const qualityVal = document.getElementById('qualityVal');
+    if (qualityInp && qualityVal) {
+      qualityInp.addEventListener('input', () => {
+        qualityVal.textContent = qualityInp.value;
+      });
+    }
+
+    initClearButtons();
+    attachCanvasEvents();
+    restoreSavedConfig();
+    
+    setUIMode(false);
+    updateStatus('未连接', 'info');
+    addLog('🎯 RDP 客户端已准备。输入框有内容时右侧显示 ✕ 清除按钮，无内容自动隐藏。');
+    logDiv.innerHTML = '';
+  })();
+</script>
+</body>
+</html>
