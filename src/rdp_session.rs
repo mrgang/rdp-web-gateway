@@ -9,9 +9,11 @@ use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
 use smallvec::SmallVec;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
-use crate::{best_encode, code_to_scancode, EncodedBlock, EncodingOpts, SessionState};
+use crate::{
+    best_encode, code_to_scancode, EncodedBlock, EncodedFrame, EncodingOpts, SessionState,
+};
 
-const TILE: u32 = 64;
+const TILE: u32 = 128;
 
 #[derive(Clone)]
 pub struct ConnectParams {
@@ -132,7 +134,7 @@ pub async fn start_session(
     })
 }
 
-type BlockTx = broadcast::Sender<EncodedBlock>;
+type BlockTx = mpsc::Sender<EncodedFrame>;
 type StatusTx = broadcast::Sender<String>;
 
 async fn forward_frames(
@@ -178,8 +180,17 @@ async fn forward_frames(
                     prev.as_ref(),
                     &encoding_opts,
                 );
-                for block in blocks {
-                    let _ = block_tx.send(block);
+                if !blocks.is_empty()
+                    && block_tx
+                        .send(EncodedFrame {
+                            width: w,
+                            height: h,
+                            blocks,
+                        })
+                        .await
+                        .is_err()
+                {
+                    break;
                 }
                 prev = Some((w, h, buffer));
             }

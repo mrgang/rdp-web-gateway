@@ -10,7 +10,7 @@ use base64::Engine;
 use image::ImageEncoder;
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
 use tower_http::cors::CorsLayer;
 
 mod crypto;
@@ -18,9 +18,12 @@ mod index_html;
 mod rdp_session;
 use rdp_session::{ConnectParams, SessionHandle};
 
-const MSG_BLOB: u32 = 0x424F5042;
+const MSG_FRAME: u32 = 0x454D5246;
 const CODEC_WEBP: u32 = 1;
+const CODEC_PNG: u32 = 2;
 const CODEC_JPEG: u32 = 3;
+const FRAME_HEADER_BYTES: usize = 16;
+const BLOCK_HEADER_BYTES: usize = 24;
 
 #[derive(Clone, Debug)]
 pub(crate) struct EncodedBlock {
@@ -30,6 +33,13 @@ pub(crate) struct EncodedBlock {
     pub(crate) h: u32,
     pub(crate) codec: &'static str,
     pub(crate) data: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct EncodedFrame {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) blocks: Vec<EncodedBlock>,
 }
 
 #[derive(Clone)]
@@ -109,7 +119,7 @@ pub(crate) struct AppState {
 }
 
 pub(crate) struct SessionState {
-    pub(crate) block_tx: broadcast::Sender<EncodedBlock>,
+    pub(crate) block_tx: mpsc::Sender<EncodedFrame>,
     pub(crate) status_tx: broadcast::Sender<String>,
     pub(crate) encoding_opts: EncodingOpts,
 }
@@ -119,10 +129,10 @@ impl SessionState {
         encoding_opts: EncodingOpts,
     ) -> (
         Arc<Self>,
-        broadcast::Receiver<EncodedBlock>,
+        mpsc::Receiver<EncodedFrame>,
         broadcast::Receiver<String>,
     ) {
-        let (block_tx, block_rx) = broadcast::channel(4096);
+        let (block_tx, block_rx) = mpsc::channel(4);
         let (status_tx, status_rx) = broadcast::channel(256);
         (
             Arc::new(Self {
@@ -134,6 +144,46 @@ impl SessionState {
             status_rx,
         )
     }
+}
+
+fn serialize_frame(frame: &EncodedFrame) -> Result<Vec<u8>, String> {
+    let block_count =
+        u32::try_from(frame.blocks.len()).map_err(|_| "too many blocks in frame".to_string())?;
+    let capacity = frame
+        .blocks
+        .iter()
+        .try_fold(FRAME_HEADER_BYTES, |size, block| {
+            size.checked_add(BLOCK_HEADER_BYTES)?
+                .checked_add(block.data.len())
+        })
+        .ok_or_else(|| "frame payload size overflow".to_string())?;
+
+    let mut payload = Vec::with_capacity(capacity);
+    payload.extend_from_slice(&MSG_FRAME.to_le_bytes());
+    payload.extend_from_slice(&frame.width.to_le_bytes());
+    payload.extend_from_slice(&frame.height.to_le_bytes());
+    payload.extend_from_slice(&block_count.to_le_bytes());
+
+    for block in &frame.blocks {
+        let codec = match block.codec {
+            "webp" => CODEC_WEBP,
+            "png" => CODEC_PNG,
+            "jpeg" => CODEC_JPEG,
+            codec => return Err(format!("unsupported image codec: {codec}")),
+        };
+        let data_len = u32::try_from(block.data.len())
+            .map_err(|_| "encoded block is too large".to_string())?;
+
+        payload.extend_from_slice(&block.x.to_le_bytes());
+        payload.extend_from_slice(&block.y.to_le_bytes());
+        payload.extend_from_slice(&block.w.to_le_bytes());
+        payload.extend_from_slice(&block.h.to_le_bytes());
+        payload.extend_from_slice(&codec.to_le_bytes());
+        payload.extend_from_slice(&data_len.to_le_bytes());
+        payload.extend_from_slice(&block.data);
+    }
+
+    Ok(payload)
 }
 
 #[cfg(test)]
@@ -157,13 +207,64 @@ mod tests {
             codec: "webp",
             data: vec![1],
         };
-        first.block_tx.send(block.clone()).unwrap();
+        first
+            .block_tx
+            .try_send(EncodedFrame {
+                width: 1,
+                height: 1,
+                blocks: vec![block.clone()],
+            })
+            .unwrap();
 
-        assert_eq!(first_rx.try_recv().unwrap().data, block.data);
+        assert_eq!(first_rx.try_recv().unwrap().blocks[0].data, block.data);
         assert!(matches!(
             second_rx.try_recv(),
-            Err(broadcast::error::TryRecvError::Empty)
+            Err(mpsc::error::TryRecvError::Empty)
         ));
+    }
+
+    #[test]
+    fn frame_serialization_groups_blocks_and_preserves_codecs() {
+        let frame = EncodedFrame {
+            width: 128,
+            height: 64,
+            blocks: vec![
+                EncodedBlock {
+                    x: 0,
+                    y: 0,
+                    w: 64,
+                    h: 64,
+                    codec: "webp",
+                    data: vec![1, 2],
+                },
+                EncodedBlock {
+                    x: 64,
+                    y: 0,
+                    w: 64,
+                    h: 64,
+                    codec: "png",
+                    data: vec![3],
+                },
+            ],
+        };
+
+        let payload = serialize_frame(&frame).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(payload[0..4].try_into().unwrap()),
+            MSG_FRAME
+        );
+        assert_eq!(u32::from_le_bytes(payload[4..8].try_into().unwrap()), 128);
+        assert_eq!(u32::from_le_bytes(payload[8..12].try_into().unwrap()), 64);
+        assert_eq!(u32::from_le_bytes(payload[12..16].try_into().unwrap()), 2);
+        assert_eq!(
+            u32::from_le_bytes(payload[32..36].try_into().unwrap()),
+            CODEC_WEBP
+        );
+        assert_eq!(
+            u32::from_le_bytes(payload[58..62].try_into().unwrap()),
+            CODEC_PNG
+        );
+        assert_eq!(&payload[66..], &[3]);
     }
 }
 
@@ -392,23 +493,19 @@ async fn ws_handler(
                 }
                 res = rx_block.recv(), if authenticated => {
                     match res {
-                        Ok(block) => {
-                            let mut frame = Vec::with_capacity(36 + block.data.len());
-                            frame.extend_from_slice(&MSG_BLOB.to_le_bytes());
-                            frame.extend_from_slice(&block.x.to_le_bytes());
-                            frame.extend_from_slice(&block.y.to_le_bytes());
-                            frame.extend_from_slice(&block.w.to_le_bytes());
-                            frame.extend_from_slice(&block.h.to_le_bytes());
-                            let cid = if block.codec == "webp" { CODEC_WEBP } else { CODEC_JPEG };
-                            frame.extend_from_slice(&cid.to_le_bytes());
-                            frame.extend_from_slice(&(block.data.len() as u32).to_le_bytes());
-                            frame.extend_from_slice(&0u32.to_le_bytes());
-                            frame.extend_from_slice(&block.data);
-                            if socket.send(axum::extract::ws::Message::Binary(frame.into())).await.is_err() { break; }
-                            sent_blocks += 1;
+                        Some(frame) => {
+                            let block_count = frame.blocks.len() as u64;
+                            let payload = match serialize_frame(&frame) {
+                                Ok(payload) => payload,
+                                Err(err) => {
+                                    log::error!("RDP 帧序列化失败: {err}");
+                                    continue;
+                                }
+                            };
+                            if socket.send(axum::extract::ws::Message::Binary(payload.into())).await.is_err() { break; }
+                            sent_blocks += block_count;
                         }
-                        Err(broadcast::error::RecvError::Lagged(_)) => {}
-                        Err(broadcast::error::RecvError::Closed) => break,
+                        None => break,
                     }
                 }
                 Ok(status_msg) = rx_status.recv(), if authenticated => {

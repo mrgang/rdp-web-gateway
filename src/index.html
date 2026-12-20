@@ -650,6 +650,8 @@
     let desktopHeight = 0;
     let pendingBitmap = null;
     let pingInterval = null;
+    let bitmapRenderQueue = Promise.resolve();
+    let bitmapRenderGeneration = 0;
 
 
     let netBytesRx = 0;
@@ -658,8 +660,6 @@
     let netRtt = 0;
     let netStatsInterval = null;
     let _netPrevRx = 0, _netPrevTx = 0, _netPrevFrames = 0;
-    let _frameBucketTs = 0;
-    const FRAME_BUCKET_MS = 16;
     const netStatsEl = document.getElementById('netStats');
     const netRttEl = document.getElementById('netRtt');
     const netRxEl = document.getElementById('netRx');
@@ -668,17 +668,17 @@
 
     function resetNetStats() {
       netBytesRx = 0; netBytesTx = 0; netFrameCount = 0; netRtt = 0;
-      _netPrevRx = 0; _netPrevTx = 0; _netPrevFrames = 0; _frameBucketTs = 0;
+      _netPrevRx = 0; _netPrevTx = 0; _netPrevFrames = 0;
       if (netStatsInterval) { clearInterval(netStatsInterval); netStatsInterval = null; }
       netStatsEl.classList.remove('active');
-      updateNetDisplay();
+      updateNetDisplay(0, 0, 0);
     }
 
     function startNetStats() {
       netBytesRx = 0; netBytesTx = 0; netFrameCount = 0; netRtt = 0;
-      _netPrevRx = 0; _netPrevTx = 0; _netPrevFrames = 0; _frameBucketTs = 0;
+      _netPrevRx = 0; _netPrevTx = 0; _netPrevFrames = 0;
       netStatsEl.classList.add('active');
-      updateNetDisplay();
+      updateNetDisplay(0, 0, 0);
 
       netStatsInterval = setInterval(() => {
         const rxRate = netBytesRx - _netPrevRx;
@@ -687,21 +687,17 @@
         _netPrevRx = netBytesRx;
         _netPrevTx = netBytesTx;
         _netPrevFrames = netFrameCount;
-
-        const savedRx = netBytesRx, savedTx = netBytesTx, savedFps = netFrameCount;
-        netBytesRx = rxRate; netBytesTx = txRate; netFrameCount = fps;
-        updateNetDisplay();
-        netBytesRx = savedRx; netBytesTx = savedTx; netFrameCount = savedFps;
+        updateNetDisplay(rxRate, txRate, fps);
       }, 1000);
     }
 
-    function updateNetDisplay() {
+    function updateNetDisplay(rxRate, txRate, fps) {
       netRttEl.textContent = netRtt > 0 ? netRtt + 'ms' : '--ms';
       netRttEl.className = 'net-stat-value' + (netRtt > 200 ? ' error' : netRtt > 80 ? ' warn' : '');
-      netRxEl.textContent = (netBytesRx / 1024).toFixed(1) + 'KB/s';
-      netTxEl.textContent = (netBytesTx / 1024).toFixed(1) + 'KB/s';
-      netFpsEl.textContent = netFrameCount + 'fps';
-      netRxEl.className = 'net-stat-value' + (netFrameCount === 0 ? ' warn' : '');
+      netRxEl.textContent = (rxRate / 1024).toFixed(1) + 'KB/s';
+      netTxEl.textContent = (txRate / 1024).toFixed(1) + 'KB/s';
+      netFpsEl.textContent = fps + 'fps';
+      netRxEl.className = 'net-stat-value' + (fps === 0 ? ' warn' : '');
     }
 
     function addLog(msg, isError = false) {
@@ -748,6 +744,8 @@
     }
 
     function resetConnection() {
+      bitmapRenderGeneration++;
+      bitmapRenderQueue = Promise.resolve();
       if (pingInterval) {
         clearInterval(pingInterval);
         pingInterval = null;
@@ -790,6 +788,17 @@
       canvas.style.height = Math.floor(canvas.height * ratio) + 'px';
     }
 
+    function setDesktopSize(width, height) {
+      desktopWidth = width;
+      desktopHeight = height;
+      if (canvas.width === width && canvas.height === height) return;
+      canvas.width = width;
+      canvas.height = height;
+      fitCanvasToViewport();
+      ctx.fillStyle = '#000000';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+    }
+
     window.addEventListener('resize', () => {
       if (canvas.width > 0 && screenDiv.style.display !== 'none') fitCanvasToViewport();
     });
@@ -805,61 +814,110 @@
 
 
 
-    const MSG_BLOB = 0x424F5042;
-    const CODEC_WEBP = 1, CODEC_JPEG = 3;
+    const MSG_FRAME = 0x454D5246;
+    const CODEC_WEBP = 1, CODEC_PNG = 2, CODEC_JPEG = 3;
+    const FRAME_HEADER_BYTES = 16;
+    const BLOCK_HEADER_BYTES = 24;
 
-    function handleRustBitmap(blob) {
-      if (!window._bitmapHits) window._bitmapHits = { total: 0, magicOk: 0, magicBad: 0, plen: 0, onload: 0, onerror: 0, err: [] };
-      window._bitmapHits.total++;
-      netBytesRx += blob.size;
+    function parseRustFrame(buffer) {
+      const view = new DataView(buffer);
+      if (view.byteLength < FRAME_HEADER_BYTES) throw new Error('frame header is truncated');
+      if (view.getUint32(0, true) !== MSG_FRAME) throw new Error('frame magic mismatch');
 
-      const now = performance.now();
-      if (now - _frameBucketTs >= FRAME_BUCKET_MS) {
-        _frameBucketTs = now;
-        netFrameCount++;
+      const width = view.getUint32(4, true);
+      const height = view.getUint32(8, true);
+      const count = view.getUint32(12, true);
+      if (!width || !height || !count) throw new Error('frame dimensions or block count is invalid');
+      if (count > Math.floor((view.byteLength - FRAME_HEADER_BYTES) / BLOCK_HEADER_BYTES)) {
+        throw new Error('frame block count exceeds payload size');
       }
 
-      blob.slice(0, 32).arrayBuffer().then(headerBuf => {
-        const dv = new DataView(headerBuf);
-        if (dv.byteLength < 32) { console.warn('[handleRustBitmap] header too small:', dv.byteLength); return; }
-        const magic = dv.getUint32(0, true);
-        if (magic !== MSG_BLOB) {
-          window._bitmapHits.magicBad++;
-          if (window._bitmapHits.magicBad <= 3) console.warn('[bitmap] magic mismatch! got=0x'+magic.toString(16)+' size='+blob.size);
-          return;
-        }
-        window._bitmapHits.magicOk++;
-        const x = dv.getUint32(4, true);
-        const y = dv.getUint32(8, true);
-        const w = dv.getUint32(12, true);
-        const h = dv.getUint32(16, true);
-        const codec = dv.getUint32(20, true);
-        const plen = dv.getUint32(24, true);
-        const reserved = dv.getUint32(28, true);
-        window._bitmapHits.plen += plen;
-        if (window._bitmapHits.total <= 3) console.log(`[bitmap #${window._bitmapHits.total}] magic=0x${magic.toString(16)} size=${blob.size} x=${x} y=${y} w=${w} h=${h} codec=${codec} plen=${plen} rsrv=${reserved}`);
-        if (plen === 0) { console.warn('[bitmap] plen=0!'); return; }
-        if (blob.size < 32 + plen) { console.warn('[bitmap] blob.size='+blob.size+' < 32+plen='+(32+plen)); return; }
-        const mime = codec === CODEC_WEBP ? 'image/webp' : 'image/jpeg';
-        const payload = blob.slice(32, 32 + plen, mime);
+      const blocks = [];
+      let offset = FRAME_HEADER_BYTES;
+      for (let i = 0; i < count; i++) {
+        if (offset + BLOCK_HEADER_BYTES > view.byteLength) throw new Error('block header is truncated');
+        const x = view.getUint32(offset, true);
+        const y = view.getUint32(offset + 4, true);
+        const blockWidth = view.getUint32(offset + 8, true);
+        const blockHeight = view.getUint32(offset + 12, true);
+        const codec = view.getUint32(offset + 16, true);
+        const length = view.getUint32(offset + 20, true);
+        offset += BLOCK_HEADER_BYTES;
 
-        const url = URL.createObjectURL(payload);
-        const img = new Image();
-        img.onload = function() {
-          window._bitmapHits.onload++;
-          ctx.drawImage(img, x, y, w, h);
-          URL.revokeObjectURL(url);
-        };
-        img.onerror = (ev) => {
-          window._bitmapHits.onerror++;
-          if (window._bitmapHits.onerror <= 5) {
-            window._bitmapHits.err.push({codec, plen, size: blob.size});
-            console.error(`[bitmap ONERROR #${window._bitmapHits.onerror}] codec=${codec} plen=${plen} blobSize=${blob.size} expected=${32+plen}`, ev?.message || ev);
+        if (!blockWidth || !blockHeight || x + blockWidth > width || y + blockHeight > height) {
+          throw new Error('block dimensions are outside the desktop frame');
+        }
+        if (!length || offset + length > view.byteLength) throw new Error('block payload is truncated');
+        const mime = codec === CODEC_WEBP ? 'image/webp'
+          : codec === CODEC_PNG ? 'image/png'
+          : codec === CODEC_JPEG ? 'image/jpeg'
+          : null;
+        if (!mime) throw new Error(`unsupported image codec: ${codec}`);
+
+        blocks.push({
+          x, y, width: blockWidth, height: blockHeight,
+          payload: new Blob([new Uint8Array(buffer, offset, length)], { type: mime })
+        });
+        offset += length;
+      }
+      if (offset !== view.byteLength) throw new Error('frame has trailing bytes');
+      return { width, height, blocks };
+    }
+
+    async function renderRustFrame(buffer, generation) {
+      if (generation !== bitmapRenderGeneration) return;
+      const frame = parseRustFrame(buffer);
+      const results = await Promise.allSettled(frame.blocks.map(async block => ({
+        ...block,
+        bitmap: await createImageBitmap(block.payload)
+      })));
+      const decoded = results.filter(result => result.status === 'fulfilled').map(result => result.value);
+      const failed = results.find(result => result.status === 'rejected');
+      if (failed) {
+        decoded.forEach(block => block.bitmap.close());
+        throw new Error(`failed to decode frame block: ${failed.reason}`);
+      }
+
+      await new Promise((resolve, reject) => {
+        requestAnimationFrame(() => {
+          try {
+            if (generation === bitmapRenderGeneration) {
+              setDesktopSize(frame.width, frame.height);
+              for (const block of decoded) {
+                ctx.drawImage(block.bitmap, block.x, block.y, block.width, block.height);
+              }
+            }
+            resolve();
+          } catch (error) {
+            reject(error);
+          } finally {
+            decoded.forEach(block => block.bitmap.close());
           }
-          URL.revokeObjectURL(url);
-        };
-        img.src = url;
-      }).catch(e => console.error('[handleRustBitmap] slice error:', e));
+        });
+      });
+    }
+
+    function handleRustFrame(data) {
+      if (data instanceof Blob) {
+        data.arrayBuffer().then(handleRustFrame).catch(error => console.error('[frame] read failed:', error));
+        return;
+      }
+      const buffer = data instanceof ArrayBuffer
+        ? data
+        : ArrayBuffer.isView(data)
+          ? data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength)
+          : null;
+      if (!buffer) {
+        console.error('[frame] unsupported binary payload');
+        return;
+      }
+
+      netBytesRx += buffer.byteLength;
+      netFrameCount++;
+      const generation = bitmapRenderGeneration;
+      bitmapRenderQueue = bitmapRenderQueue
+        .then(() => renderRustFrame(buffer, generation))
+        .catch(error => console.error('[frame] render failed:', error));
     }
 
     function connect() {
@@ -945,7 +1003,6 @@
             ws.send(s);
             }
           }, 3000);
-          setInterval(updateNetDisplay, 1000);
         };
       
         ws.onmessage = function(event) {
@@ -989,25 +1046,15 @@
                 pendingBitmap = { x: msg.x, y: msg.y, w: msg.w, h: msg.h };
               }
               else if (msg.type === 'desktop_size') {
-                desktopWidth = msg.w;
-                desktopHeight = msg.h;
-                canvas.width = desktopWidth;
-                canvas.height = desktopHeight;
-                fitCanvasToViewport();
+                setDesktopSize(msg.w, msg.h);
                 addLog(`🖥️ 远程桌面分辨率: ${desktopWidth} x ${desktopHeight} (自适应容器)`);
-                ctx.fillStyle = '#000000';
-                ctx.fillRect(0, 0, canvas.width, canvas.height);
               }
             } catch(e) {
               addLog(`解析消息异常: ${e.message}`, true);
             }
           } 
-          else if (event.data instanceof Blob) {
-            handleRustBitmap(event.data);
-          }
-          else if (event.data instanceof ArrayBuffer || ArrayBuffer.isView(event.data)) {
-            const blob = new Blob([event.data]);
-            handleRustBitmap(blob);
+          else if (event.data instanceof Blob || event.data instanceof ArrayBuffer || ArrayBuffer.isView(event.data)) {
+            handleRustFrame(event.data);
           }
         };
 
@@ -1016,6 +1063,8 @@
           if (connected) updateStatus('连接已断开', 'error');
           else updateStatus('连接失败', 'error');
           connected = false;
+          bitmapRenderGeneration++;
+          bitmapRenderQueue = Promise.resolve();
           if (pingInterval) { clearInterval(pingInterval); pingInterval = null; }
           resetNetStats();
           setUIMode(false);
