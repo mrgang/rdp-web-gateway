@@ -3,6 +3,11 @@ name: Build and package
 on:
   push:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Optional version tag to publish as a GitHub Release (for example v0.1.1)
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -36,7 +41,28 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        if: matrix.platform != 'linux'
+      - name: Build Linux binary with glibc 2.17 compatibility
+        if: matrix.platform == 'linux'
+        shell: bash
+        run: |
+          docker run --rm \
+            --volume "$GITHUB_WORKSPACE:/workspace" \
+            --workdir /workspace \
+            quay.io/pypa/manylinux2014_x86_64:latest \
+            bash -c '
+              set -euo pipefail
+              export PATH="/opt/rh/devtoolset-10/root/usr/bin:$PATH"
+              curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs \
+                | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
+              source "$HOME/.cargo/env"
+              cargo build --locked --release
+              max_glibc=$(readelf --version-info target/release/rdp-web-gateway \
+                | grep -oE "GLIBC_[0-9.]+" | sort -Vu | tail -n 1)
+              echo "Maximum required glibc: ${max_glibc:-none}"
+            '
       - name: Build release binary
+        if: matrix.platform != 'linux'
         run: cargo build --locked --release
       - name: Package Unix binary
         if: runner.os != 'Windows'
@@ -62,7 +88,7 @@ jobs:
           retention-days: 14
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
     needs: package
     runs-on: ubuntu-22.04
     permissions:
@@ -77,11 +103,18 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
         run: |
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" release-assets/* --clobber
+          if [[ "$RELEASE_TAG" != v* ]]; then
+            echo "Release tag must start with v: $RELEASE_TAG" >&2
+            exit 1
+          fi
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" release-assets/* --clobber --repo "$GITHUB_REPOSITORY"
           else
-            gh release create "$GITHUB_REF_NAME" release-assets/* \
-              --title "$GITHUB_REF_NAME" \
-              --generate-notes
+            gh release create "$RELEASE_TAG" release-assets/* \
+              --title "$RELEASE_TAG" \
+              --generate-notes \
+              --target "$GITHUB_SHA" \
+              --repo "$GITHUB_REPOSITORY"
           fi

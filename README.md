@@ -1,6 +1,6 @@
 # RDP Web Gateway
 
-`RDP Web Gateway` 是一个使用 Rust 编写的浏览器 RDP 网关。浏览器通过 WebSocket 连接服务端，服务端使用 IronRDP 原生连接 Windows RDP，将桌面帧差分成 64×64 图块并编码为 WebP/JPEG，再发送到浏览器。
+`RDP Web Gateway` 是一个使用 Rust 编写的浏览器 RDP 网关。浏览器通过 WebSocket 连接服务端，服务端使用 IronRDP 原生连接 Windows RDP，将桌面帧差分成 128×128 图块并编码为 WebP/JPEG，再发送到浏览器。
 
 <p align="center">
   <img src="./main.png" alt="RDP Web Gateway 界面截图" width="720">
@@ -10,7 +10,7 @@
 
 - 原生 IronRDP RDP 客户端
 - 浏览器端鼠标、键盘和 Ctrl+Alt+Del 输入
-- 64×64 画面分块差分与脏块编码
+- 128×128 画面分块差分与脏块编码
 - WebP 无损、WebP 有损、JPEG 和 PNG 编码
 - AES-256-GCM 加密传输首帧凭据
 - 每日动态访问路径与未知路径伪装
@@ -101,7 +101,7 @@ rdp-web-gateway
   ├─ Axum HTTP/WebSocket 路由
   ├─ AES-256-GCM 凭据解密
   ├─ IronRDP 原生 RDP 会话
-  └─ 64×64 图块差分与图片编码
+  └─ 128×128 图块差分与图片编码
          │
          ▼
 Windows RDP 主机
@@ -135,21 +135,24 @@ Windows RDP 主机
 {"type":"special","cmd":"ctrlaltdel"}
 ```
 
-服务端二进制帧为小端格式：
+服务端以单条二进制 WebSocket 消息发送一次画面更新，帧头和图块均为小端格式：
 
 ```text
-MSG_BLOB (4 bytes)
-x (4 bytes)
-y (4 bytes)
-w (4 bytes)
-h (4 bytes)
-codec ID (4 bytes)
-data length (4 bytes)
-reserved (4 bytes)
-image data
+MSG_FRAME (4 bytes)
+desktop width (4 bytes)
+desktop height (4 bytes)
+block count (4 bytes)
+repeated block entries:
+  x (4 bytes)
+  y (4 bytes)
+  width (4 bytes)
+  height (4 bytes)
+  codec ID (4 bytes)
+  data length (4 bytes)
+  image data
 ```
 
-其中 `MSG_BLOB` 为 `0x424F5042`，`codec ID` 为 `1` 表示 WebP，其他值在当前前端中按 JPEG 处理。
+`codec ID` 为 `1` 表示 WebP、`2` 表示 PNG、`3` 表示 JPEG。
 
 ## 前端开发
 
@@ -179,13 +182,13 @@ cargo build --release
 
 ## GitHub Actions 打包
 
-每次推送提交或手动触发 Actions 时，工作流会运行格式检查、测试和 Clippy，并为 Linux、macOS、Windows 构建压缩包。可在 GitHub 仓库的 Actions 运行记录中下载构建产物。
+每次推送提交或手动触发 Actions 时，工作流会运行格式检查、测试和 Clippy，并为 Linux、macOS、Windows 构建压缩包。Linux 二进制在 manylinux2014 环境中构建，兼容 glibc 2.17 及以上版本。可在 GitHub 仓库的 Actions 运行记录中下载构建产物。
 
-推送 `v` 开头的标签还会自动创建 GitHub Release 并附上三个平台的压缩包：
+推送 `v` 开头的版本标签会自动创建 GitHub Release 并附上三个平台的压缩包。也可以手动运行 Actions，在 `release_tag` 输入框填写版本标签（例如 `v0.1.1`）来发布；留空时只构建下载包：
 
 ```bash
-git tag v0.1.0
-git push origin v0.1.0
+git tag v0.1.1
+git push origin v0.1.1
 ```
 
 ## 许可证
