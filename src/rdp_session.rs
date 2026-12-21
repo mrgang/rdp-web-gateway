@@ -10,10 +10,11 @@ use smallvec::SmallVec;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::{
-    best_encode, code_to_scancode, EncodedBlock, EncodedFrame, EncodingOpts, SessionState,
+    best_encode, code_is_extended, code_to_scancode, EncodedBlock, EncodedFrame, EncodingOpts,
+    SessionState,
 };
 
-const TILE: u32 = 128;
+const TILE: u32 = 64;
 
 #[derive(Clone)]
 pub struct ConnectParams {
@@ -308,7 +309,7 @@ pub fn json_to_input(txt: &str, tx: &mpsc::UnboundedSender<RdpInputEvent>) -> Re
 
     match t {
         "keydown" | "keyup" => {
-            let flags = if t == "keyup" {
+            let key_flags = if t == "keyup" {
                 KeyboardFlags::RELEASE
             } else {
                 KeyboardFlags::empty()
@@ -322,19 +323,41 @@ pub fn json_to_input(txt: &str, tx: &mpsc::UnboundedSender<RdpInputEvent>) -> Re
                 code_to_scancode(code)
             };
             let ch = key.chars().next().unwrap_or('\0');
-            let unicode = if ch != '\0' && !ch.is_control() && key.chars().count() == 1 {
-                ch as u32
-            } else {
-                0
-            };
+            let ctrl_key = msg
+                .get("ctrlKey")
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false);
+            let alt_key = msg
+                .get("altKey")
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false);
+            let meta_key = msg
+                .get("metaKey")
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false);
+            let alt_graph = msg
+                .get("altGraph")
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false);
+            let is_shortcut = !alt_graph && (ctrl_key || alt_key || meta_key);
+            let unicode =
+                if !is_shortcut && ch != '\0' && !ch.is_control() && key.chars().count() == 1 {
+                    ch as u32
+                } else {
+                    0
+                };
 
             if unicode > 0 && unicode <= u16::MAX as u32 {
                 events.push(FastPathInputEvent::UnicodeKeyboardEvent(
-                    flags,
+                    key_flags,
                     unicode as u16,
                 ));
             } else if sc > 0 && sc <= u8::MAX as u32 {
-                events.push(FastPathInputEvent::KeyboardEvent(flags, sc as u8));
+                let mut scan_flags = key_flags;
+                if code_is_extended(code, key) {
+                    scan_flags |= KeyboardFlags::EXTENDED;
+                }
+                events.push(FastPathInputEvent::KeyboardEvent(scan_flags, sc as u8));
             }
         }
         "mousemove" => {
@@ -407,4 +430,177 @@ pub fn json_to_input(txt: &str, tx: &mpsc::UnboundedSender<RdpInputEvent>) -> Re
     }
     tx.send(RdpInputEvent::FastPath(events))
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_shortcut_uses_physical_scancodes() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        json_to_input(
+            r#"{"type":"keydown","code":"KeyC","key":"c","ctrlKey":true}"#,
+            &tx,
+        )
+        .unwrap();
+        json_to_input(
+            r#"{"type":"keyup","code":"KeyC","key":"c","ctrlKey":true}"#,
+            &tx,
+        )
+        .unwrap();
+
+        let Some(RdpInputEvent::FastPath(down)) = rx.try_recv().ok() else {
+            panic!("expected keydown event");
+        };
+        assert!(matches!(
+            down.as_slice(),
+            [FastPathInputEvent::KeyboardEvent(flags, 0x2E)] if flags.is_empty()
+        ));
+
+        let Some(RdpInputEvent::FastPath(up)) = rx.try_recv().ok() else {
+            panic!("expected keyup event");
+        };
+        assert!(matches!(
+            up.as_slice(),
+            [FastPathInputEvent::KeyboardEvent(flags, 0x2E)] if flags == &KeyboardFlags::RELEASE
+        ));
+
+        json_to_input(
+            r#"{"type":"keydown","code":"KeyV","key":"v","ctrlKey":true}"#,
+            &tx,
+        )
+        .unwrap();
+        let Some(RdpInputEvent::FastPath(paste)) = rx.try_recv().ok() else {
+            panic!("expected Ctrl+V event");
+        };
+        assert!(matches!(
+            paste.as_slice(),
+            [FastPathInputEvent::KeyboardEvent(flags, 0x2F)] if flags.is_empty()
+        ));
+    }
+
+    #[test]
+    fn plain_text_keeps_unicode_input() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        json_to_input(
+            r#"{"type":"keydown","code":"KeyA","key":"a","ctrlKey":false}"#,
+            &tx,
+        )
+        .unwrap();
+
+        let Some(RdpInputEvent::FastPath(events)) = rx.try_recv().ok() else {
+            panic!("expected unicode input event");
+        };
+        assert!(matches!(
+            events.as_slice(),
+            [FastPathInputEvent::UnicodeKeyboardEvent(flags, code)]
+                if flags.is_empty() && *code == 'a' as u16
+        ));
+
+        json_to_input(
+            r#"{"type":"keydown","code":"KeyQ","key":"@","ctrlKey":true,"altKey":true,"altGraph":true}"#,
+            &tx,
+        )
+        .unwrap();
+        let Some(RdpInputEvent::FastPath(alt_graph_events)) = rx.try_recv().ok() else {
+            panic!("expected AltGraph text input event");
+        };
+        assert!(matches!(
+            alt_graph_events.as_slice(),
+            [FastPathInputEvent::UnicodeKeyboardEvent(flags, code)]
+                if flags.is_empty() && *code == '@' as u16
+        ));
+    }
+
+    #[test]
+    fn navigation_keys_use_extended_scancodes() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        for (code, key, scancode) in [
+            ("ArrowUp", "ArrowUp", 0x48),
+            ("Numpad8", "ArrowUp", 0x48),
+            ("NumpadEnter", "Enter", 0x1C),
+        ] {
+            for event_type in ["keydown", "keyup"] {
+                json_to_input(
+                    &format!(
+                        r#"{{"type":"{event_type}","code":"{code}","key":"{key}","ctrlKey":false}}"#
+                    ),
+                    &tx,
+                )
+                .unwrap();
+
+                let Some(RdpInputEvent::FastPath(events)) = rx.try_recv().ok() else {
+                    panic!("expected keyboard event for {code} {event_type}");
+                };
+                let expected_flags = if event_type == "keyup" {
+                    KeyboardFlags::RELEASE | KeyboardFlags::EXTENDED
+                } else {
+                    KeyboardFlags::EXTENDED
+                };
+                assert!(matches!(
+                    events.as_slice(),
+                    [FastPathInputEvent::KeyboardEvent(flags, code)]
+                        if *flags == expected_flags && *code == scancode
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn shifted_symbols_are_sent_as_unicode_input() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        json_to_input(
+            r#"{"type":"keydown","code":"Digit1","key":"!","shiftKey":true}"#,
+            &tx,
+        )
+        .unwrap();
+
+        let Some(RdpInputEvent::FastPath(events)) = rx.try_recv().ok() else {
+            panic!("expected shifted symbol input");
+        };
+        assert!(matches!(
+            events.as_slice(),
+            [FastPathInputEvent::UnicodeKeyboardEvent(flags, code)]
+                if flags.is_empty() && *code == '!' as u16
+        ));
+    }
+
+    #[test]
+    fn diff_encodes_changed_64_pixel_tiles() {
+        let width = 130;
+        let height = 65;
+        let previous = vec![0; (width * height) as usize];
+        let mut current = previous.clone();
+        current[0] = 1;
+        current[64] = 1;
+        current[(64 * width + 128) as usize] = 1;
+        let opts = EncodingOpts {
+            codec: "png".to_string(),
+            quality: 70,
+        };
+
+        let blocks = diff_to_blocks(
+            &current,
+            width,
+            height,
+            false,
+            Some(&(width, height, previous)),
+            &opts,
+        );
+
+        let positions: Vec<_> = blocks.iter().map(|block| (block.x, block.y)).collect();
+        assert_eq!(positions, [(0, 0), (64, 0), (128, 64)]);
+        assert_eq!(
+            blocks
+                .iter()
+                .map(|block| (block.w, block.h))
+                .collect::<Vec<_>>(),
+            [(64, 64), (64, 64), (2, 1)]
+        );
+    }
 }

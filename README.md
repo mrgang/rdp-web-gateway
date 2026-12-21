@@ -1,6 +1,6 @@
 # RDP Web Gateway
 
-`RDP Web Gateway` 是一个使用 Rust 编写的浏览器 RDP 网关。浏览器通过 WebSocket 连接服务端，服务端使用 IronRDP 原生连接 Windows RDP，将桌面帧差分成 128×128 图块并编码为 WebP/JPEG，再发送到浏览器。
+`RDP Web Gateway` 是一个使用 Rust 编写的浏览器 RDP 网关。浏览器通过 WebSocket 连接服务端，服务端使用 IronRDP 原生连接 Windows RDP，将桌面帧差分成 64×64 图块并编码为 WebP/JPEG，再发送到浏览器。
 
 <p align="center">
   <img src="./main.png" alt="RDP Web Gateway 界面截图" width="720">
@@ -10,7 +10,7 @@
 
 - 原生 IronRDP RDP 客户端
 - 浏览器端鼠标、键盘和 Ctrl+Alt+Del 输入
-- 128×128 画面分块差分与脏块编码
+- 64×64 画面分块差分与脏块编码
 - WebP 无损、WebP 有损、JPEG 和 PNG 编码
 - AES-256-GCM 加密传输首帧凭据
 - 每日动态访问路径与未知路径伪装
@@ -38,10 +38,23 @@ cargo build --release
 cargo run -- -listen :53389 -codec webp-lossless -quality 50
 ```
 
-也可以直接运行发布二进制：
+也可以明确指定监听所有 IPv4 网卡后运行发布二进制：
 
 ```bash
-./target/release/rdp-web-gateway -listen :53389 -codec webp-lossless -quality 50
+./target/release/rdp-web-gateway -listen 0.0.0.0:53389 -codec webp-lossless -quality 50
+```
+
+确认服务在本机正常响应：
+
+```bash
+curl -i http://127.0.0.1:53389/healthz
+```
+
+若本机可访问而其他机器不能访问，请在 Rocky Linux 8 上放行端口，并检查云平台安全组/网络 ACL：
+
+```bash
+sudo firewall-cmd --permanent --add-port=53389/tcp
+sudo firewall-cmd --reload
 ```
 
 浏览器访问当前 UTC 日期对应的入口：
@@ -78,6 +91,7 @@ RUST_LOG=debug cargo run
 4. 选择分辨率、编码格式和质量后建立连接。
 
 密码可选择保存在浏览器本地存储中。请仅在受信任设备上使用该选项。
+若画面不够流畅，可优先使用 WebP 有损编码、将质量调到 50–70，或降低远程分辨率；WebP 无损和 PNG 通常需要更多编码时间与带宽。
 
 ## 安全说明
 
@@ -101,7 +115,7 @@ rdp-web-gateway
   ├─ Axum HTTP/WebSocket 路由
   ├─ AES-256-GCM 凭据解密
   ├─ IronRDP 原生 RDP 会话
-  └─ 128×128 图块差分与图片编码
+  └─ 64×64 图块差分与图片编码
          │
          ▼
 Windows RDP 主机
@@ -182,7 +196,15 @@ cargo build --release
 
 ## GitHub Actions 打包
 
-每次推送提交或手动触发 Actions 时，工作流会运行格式检查、测试和 Clippy，并为 Linux、macOS、Windows 构建压缩包。Linux 二进制在 manylinux2014 环境中构建，兼容 glibc 2.17 及以上版本。可在 GitHub 仓库的 Actions 运行记录中下载构建产物。
+每次推送提交或手动触发 Actions 时，工作流会运行格式检查、测试和 Clippy，并为 Linux、macOS、Windows 构建压缩包。Linux x86_64 包使用 musl 静态链接，不依赖目标服务器上的 glibc 版本。可在 GitHub 仓库的 Actions 运行记录中下载构建产物。
+
+Linux 发布包使用静态 musl 链接，可在 Rocky Linux 8 等 x86_64 Linux 发行版上运行。也可以在本机交叉编译并打包；需安装 Rust、tar、file，以及 `musl-gcc`（Linux）或 Zig（macOS/Linux）：
+
+```bash
+./scripts/package-linux-musl.sh
+```
+
+脚本会生成 `dist/rdp-web-gateway-linux-musl-x86_64.tar.gz`，并验证生成的是静态链接二进制。若服务器本机访问 `/healthz` 正常、外部仍连接不上，通常需要检查服务器防火墙与云平台入站规则。
 
 推送 `v` 开头的版本标签会自动创建 GitHub Release 并附上三个平台的压缩包。也可以手动运行 Actions，在 `release_tag` 输入框填写版本标签（例如 `v0.1.1`）来发布；留空时只构建下载包：
 

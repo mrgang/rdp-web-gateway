@@ -266,13 +266,35 @@ mod tests {
         );
         assert_eq!(&payload[66..], &[3]);
     }
+
+    #[test]
+    fn letter_scancodes_follow_physical_keyboard_layout() {
+        assert_eq!(code_to_scancode("KeyC"), 0x2E);
+        assert_eq!(code_to_scancode("KeyD"), 0x20);
+        assert_eq!(code_to_scancode("KeyV"), 0x2F);
+    }
+
+    #[test]
+    fn numpad_digit_codes_map_to_their_scancodes() {
+        assert_eq!(code_to_scancode("Numpad0"), 0x52);
+        assert_eq!(code_to_scancode("Numpad1"), 0x4F);
+        assert_eq!(code_to_scancode("Numpad8"), 0x48);
+        assert_eq!(code_to_scancode("Numpad9"), 0x49);
+        assert_eq!(code_to_scancode("NumLock"), 0x45);
+        assert!(!code_is_extended("Numpad5", "Clear"));
+        assert!(code_is_extended("Numpad8", "ArrowUp"));
+    }
 }
 
 pub(crate) fn code_to_scancode(code: &str) -> u32 {
     if code.len() == 4 && code.starts_with("Key") {
         let c = code.as_bytes()[3];
         if c.is_ascii_uppercase() {
-            return (c - b'A' + 0x1E) as u32;
+            const KEY_SCANCODES: [u32; 26] = [
+                0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32, 0x31,
+                0x18, 0x19, 0x10, 0x13, 0x1F, 0x14, 0x16, 0x2F, 0x11, 0x2D, 0x15, 0x2C,
+            ];
+            return KEY_SCANCODES[(c - b'A') as usize];
         }
     }
     if code.len() == 6 && code.starts_with("Digit") {
@@ -284,8 +306,7 @@ pub(crate) fn code_to_scancode(code: &str) -> u32 {
             return (c - b'1' + 0x02) as u32;
         }
     }
-    if code.len() == 5 && code.starts_with("Nump") {
-        let rest = &code[5..];
+    if let Some(rest) = code.strip_prefix("Numpad") {
         if let Ok(n) = rest.parse::<u32>() {
             return match n {
                 0 => 0x52,
@@ -350,6 +371,7 @@ pub(crate) fn code_to_scancode(code: &str) -> u32 {
         "Slash" => 0x35,
         "Space" => 0x39,
         "CapsLock" => 0x3A,
+        "NumLock" => 0x45,
         "ShiftLeft" => 0x2A,
         "ShiftRight" => 0x36,
         "ControlLeft" => 0x1D,
@@ -374,6 +396,43 @@ pub(crate) fn code_to_scancode(code: &str) -> u32 {
         "PageDown" => 0x51,
         _ => 0,
     }
+}
+
+pub(crate) fn code_is_extended(code: &str, key: &str) -> bool {
+    matches!(
+        code,
+        "ControlRight"
+            | "AltRight"
+            | "MetaLeft"
+            | "MetaRight"
+            | "ContextMenu"
+            | "ArrowUp"
+            | "ArrowDown"
+            | "ArrowLeft"
+            | "ArrowRight"
+            | "NumpadDivide"
+            | "NumpadEnter"
+            | "Insert"
+            | "Home"
+            | "PageUp"
+            | "Delete"
+            | "End"
+            | "PageDown"
+            | "PrintScreen"
+    ) || (code.starts_with("Numpad")
+        && matches!(
+            key,
+            "Insert"
+                | "End"
+                | "ArrowDown"
+                | "PageDown"
+                | "ArrowLeft"
+                | "ArrowRight"
+                | "Home"
+                | "ArrowUp"
+                | "PageUp"
+                | "Delete"
+        ))
 }
 
 fn handle_input_json(session: Option<&SessionHandle>, txt: &str) -> Result<(), String> {
@@ -595,6 +654,10 @@ async fn health(Path(date): Path<String>) -> impl IntoResponse {
     (StatusCode::OK, "OK").into_response()
 }
 
+async fn healthz() -> impl IntoResponse {
+    (StatusCode::OK, "OK")
+}
+
 fn parse_cli() -> (String, String, u8) {
     let args: Vec<String> = std::env::args().collect();
     let mut listen = ":53389".to_string();
@@ -704,6 +767,7 @@ async fn main() -> Result<()> {
     let app = Router::new()
         .route("/time{date}", get(time_html))
         .route("/time{date}/health", get(health))
+        .route("/healthz", get(healthz))
         .route("/time{date}/ws", get(ws_handler))
         .fallback(get(not_found))
         .layer(CorsLayer::permissive())

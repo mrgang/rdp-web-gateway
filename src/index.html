@@ -479,8 +479,8 @@
       </select>
       <div style="flex:1.1; display:flex; gap:8px; align-items:center;">
         <span style="font-size:0.78rem; color:var(--text-secondary); white-space:nowrap;">质量</span>
-        <input type="range" id="inpQuality" min="10" max="100" step="5" value="90" style="flex:1; accent-color:var(--accent);">
-        <span id="qualityVal" style="font-size:0.85rem; color:var(--text-primary); min-width:2.2em; text-align:right;">90</span>
+        <input type="range" id="inpQuality" min="10" max="100" step="5" value="70" style="flex:1; accent-color:var(--accent);">
+        <span id="qualityVal" style="font-size:0.85rem; color:var(--text-primary); min-width:2.2em; text-align:right;">70</span>
       </div>
     </div>
   </div>
@@ -646,11 +646,19 @@
 
     let ws = null;
     let connected = false;
+    const pressedKeys = new Map();
+    const pressedPointers = new Map();
+    let lastMousePosition = { x: 0, y: 0 };
+    let pendingMousePosition = null;
+    let mouseMoveScheduled = false;
     let desktopWidth = 0;
     let desktopHeight = 0;
     let pendingBitmap = null;
     let pingInterval = null;
-    let bitmapRenderQueue = Promise.resolve();
+    let pendingRenderFrame = null;
+    let frameRenderActive = false;
+    let lastQueuedFrameWidth = 0;
+    let lastQueuedFrameHeight = 0;
     let bitmapRenderGeneration = 0;
 
 
@@ -744,8 +752,11 @@
     }
 
     function resetConnection() {
+      releasePressedInputs();
       bitmapRenderGeneration++;
-      bitmapRenderQueue = Promise.resolve();
+      pendingRenderFrame = null;
+      lastQueuedFrameWidth = 0;
+      lastQueuedFrameHeight = 0;
       if (pingInterval) {
         clearInterval(pingInterval);
         pingInterval = null;
@@ -776,6 +787,27 @@
       }
     }
 
+    function releasePressedInputs() {
+      for (const [pointerId, button] of pressedPointers) {
+        sendInput({
+          type: 'mouseup',
+          button,
+          x: lastMousePosition.x,
+          y: lastMousePosition.y
+        });
+        pressedPointers.delete(pointerId);
+      }
+      for (const keyEvent of pressedKeys.values()) {
+        sendInput({ ...keyEvent, type: 'keyup' });
+      }
+      pressedKeys.clear();
+    }
+
+    window.addEventListener('blur', releasePressedInputs);
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) releasePressedInputs();
+    });
+
     function fitCanvasToViewport() {
       if (!canvas.width || !canvas.height) return;
 
@@ -805,11 +837,19 @@
 
     function getCanvasCoords(e) {
       const rect = canvas.getBoundingClientRect();
-      const scaleX = canvas.width / rect.width;
-      const scaleY = canvas.height / rect.height;
-      let x = (e.clientX - rect.left) * scaleX;
-      let y = (e.clientY - rect.top) * scaleY;
-      return { x: Math.max(0, Math.min(canvas.width, Math.round(x))), y: Math.max(0, Math.min(canvas.height, Math.round(y))) };
+      const style = window.getComputedStyle(canvas);
+      const contentLeft = rect.left + parseFloat(style.borderLeftWidth);
+      const contentTop = rect.top + parseFloat(style.borderTopWidth);
+      const contentWidth = canvas.clientWidth;
+      const contentHeight = canvas.clientHeight;
+      const scaleX = canvas.width / contentWidth;
+      const scaleY = canvas.height / contentHeight;
+      const x = (e.clientX - contentLeft) * scaleX;
+      const y = (e.clientY - contentTop) * scaleY;
+      return {
+        x: Math.max(0, Math.min(canvas.width - 1, Math.round(x))),
+        y: Math.max(0, Math.min(canvas.height - 1, Math.round(y)))
+      };
     }
 
 
@@ -864,9 +904,8 @@
       return { width, height, blocks };
     }
 
-    async function renderRustFrame(buffer, generation) {
+    async function renderRustFrame(frame, generation) {
       if (generation !== bitmapRenderGeneration) return;
-      const frame = parseRustFrame(buffer);
       const results = await Promise.allSettled(frame.blocks.map(async block => ({
         ...block,
         bitmap: await createImageBitmap(block.payload)
@@ -914,10 +953,63 @@
 
       netBytesRx += buffer.byteLength;
       netFrameCount++;
-      const generation = bitmapRenderGeneration;
-      bitmapRenderQueue = bitmapRenderQueue
-        .then(() => renderRustFrame(buffer, generation))
-        .catch(error => console.error('[frame] render failed:', error));
+      let frame;
+      try {
+        frame = parseRustFrame(buffer);
+      } catch (error) {
+        console.error('[frame] parse failed:', error);
+        return;
+      }
+
+      if (frame.width !== lastQueuedFrameWidth || frame.height !== lastQueuedFrameHeight) {
+        if (lastQueuedFrameWidth !== 0) bitmapRenderGeneration++;
+        lastQueuedFrameWidth = frame.width;
+        lastQueuedFrameHeight = frame.height;
+        pendingRenderFrame = {
+          width: frame.width,
+          height: frame.height,
+          generation: bitmapRenderGeneration,
+          blocks: new Map()
+        };
+      } else if (!pendingRenderFrame) {
+        pendingRenderFrame = {
+          width: frame.width,
+          height: frame.height,
+          generation: bitmapRenderGeneration,
+          blocks: new Map()
+        };
+      }
+
+      for (const block of frame.blocks) {
+        const key = `${block.x}:${block.y}:${block.width}:${block.height}`;
+        pendingRenderFrame.blocks.set(key, block);
+      }
+
+      if (!frameRenderActive) {
+        frameRenderActive = true;
+        void drainRenderFrames();
+      }
+    }
+
+    async function drainRenderFrames() {
+      while (pendingRenderFrame) {
+        const pending = pendingRenderFrame;
+        pendingRenderFrame = null;
+        try {
+          await renderRustFrame({
+            width: pending.width,
+            height: pending.height,
+            blocks: Array.from(pending.blocks.values())
+          }, pending.generation);
+        } catch (error) {
+          console.error('[frame] render failed:', error);
+        }
+      }
+      frameRenderActive = false;
+      if (pendingRenderFrame) {
+        frameRenderActive = true;
+        void drainRenderFrames();
+      }
     }
 
     function connect() {
@@ -1006,15 +1098,6 @@
         };
       
         ws.onmessage = function(event) {
-          const type = typeof event.data;
-          const size = event.data ? (event.data.byteLength ?? event.data.size ?? event.data.length ?? '?') : 'null';
-          window.__wsMsgCount = (window.__wsMsgCount || 0) + 1;
-          window.__wsBinaryCount = (typeof event.data !== 'string') ? (window.__wsBinaryCount || 0) + 1 : (window.__wsBinaryCount || 0);
-          console.log(`[WS MSG #${window.__wsMsgCount}] type=${type} size=${size} data=${event.data?.constructor?.name}`);
-          if (window.__wsMsgCount <= 5 || window.__wsMsgCount % 500 === 0) {
-            const el = document.getElementById('log');
-            if (el) el.innerHTML += `<div>[DEBUG] msg#${window.__wsMsgCount} type=${type} bin=${window.__wsBinaryCount} size=${size}</div>`;
-          }
           if (typeof event.data === 'string') {
             netBytesRx += event.data.length;
             try {
@@ -1059,12 +1142,15 @@
         };
 
         ws.onclose = function(ev) {
+          releasePressedInputs();
           addLog(`🔴 连接关闭: code=${ev.code} reason=${ev.reason || '无'}`);
           if (connected) updateStatus('连接已断开', 'error');
           else updateStatus('连接失败', 'error');
           connected = false;
           bitmapRenderGeneration++;
-          bitmapRenderQueue = Promise.resolve();
+          pendingRenderFrame = null;
+          lastQueuedFrameWidth = 0;
+          lastQueuedFrameHeight = 0;
           if (pingInterval) { clearInterval(pingInterval); pingInterval = null; }
           resetNetStats();
           setUIMode(false);
@@ -1080,6 +1166,7 @@
     }
     
     function disconnect() {
+      releasePressedInputs();
       if (ws) {
         try { ws.close(1000, "用户主动断开"); } catch(e) {}
         ws = null;
@@ -1157,31 +1244,68 @@
       canvas.addEventListener('keydown', (e) => {
         if (!connected) return;
         e.preventDefault();
-        sendInput({type: 'keydown', code: e.code, key: e.key});
+        const keyEvent = {
+          code: e.code,
+          key: e.key,
+          ctrlKey: e.ctrlKey,
+          altKey: e.altKey,
+          metaKey: e.metaKey,
+          altGraph: e.getModifierState('AltGraph')
+        };
+        pressedKeys.set(e.code, keyEvent);
+        sendInput({type: 'keydown', ...keyEvent});
       });
       canvas.addEventListener('keyup', (e) => {
         if (!connected) return;
         e.preventDefault();
-        sendInput({type: 'keyup', code: e.code, key: e.key});
+        const keyEvent = pressedKeys.get(e.code) || {
+          code: e.code,
+          key: e.key,
+          ctrlKey: e.ctrlKey,
+          altKey: e.altKey,
+          metaKey: e.metaKey,
+          altGraph: e.getModifierState('AltGraph')
+        };
+        sendInput({type: 'keyup', ...keyEvent});
+        pressedKeys.delete(e.code);
       });
-      canvas.addEventListener('mousedown', (e) => {
+      canvas.addEventListener('blur', releasePressedInputs);
+      canvas.addEventListener('pointerdown', (e) => {
         if (!connected) return;
         e.preventDefault();
         canvas.focus();
+        canvas.setPointerCapture(e.pointerId);
         const pos = getCanvasCoords(e);
+        lastMousePosition = pos;
+        pressedPointers.set(e.pointerId, e.button);
         sendInput({type: 'mousedown', x: pos.x, y: pos.y, button: e.button});
       });
-      canvas.addEventListener('mouseup', (e) => {
-        if (!connected) return;
+      const releasePointer = (e) => {
+        const button = pressedPointers.get(e.pointerId);
+        if (button === undefined) return;
+        pressedPointers.delete(e.pointerId);
         e.preventDefault();
         const pos = getCanvasCoords(e);
-        sendInput({type: 'mouseup', x: pos.x, y: pos.y, button: e.button});
-      });
-      canvas.addEventListener('mousemove', (e) => {
+        lastMousePosition = pos;
+        sendInput({type: 'mouseup', x: pos.x, y: pos.y, button});
+      };
+      canvas.addEventListener('pointerup', releasePointer);
+      canvas.addEventListener('pointercancel', releasePointer);
+      canvas.addEventListener('lostpointercapture', releasePointer);
+      canvas.addEventListener('pointermove', (e) => {
         if (!connected) return;
         e.preventDefault();
-        const pos = getCanvasCoords(e);
-        sendInput({type: 'mousemove', x: pos.x, y: pos.y});
+        pendingMousePosition = getCanvasCoords(e);
+        if (!mouseMoveScheduled) {
+          mouseMoveScheduled = true;
+          requestAnimationFrame(() => {
+            mouseMoveScheduled = false;
+            if (!connected || !pendingMousePosition) return;
+            lastMousePosition = pendingMousePosition;
+            sendInput({type: 'mousemove', x: lastMousePosition.x, y: lastMousePosition.y});
+            pendingMousePosition = null;
+          });
+        }
       });
       canvas.addEventListener('contextmenu', (e) => {
         e.preventDefault();
