@@ -30,38 +30,14 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
-      - name: Build Linux binary with CentOS 7 glibc compatibility
-        run: |
-          docker run --rm \
-            --volume "$GITHUB_WORKSPACE:/workspace" \
-            --workdir /workspace \
-            quay.io/pypa/manylinux2014_x86_64:latest \
-            bash -c '
-              set -euo pipefail
-              export PATH="/opt/rh/devtoolset-10/root/usr/bin:$PATH"
-              curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs \
-                | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
-              source "$HOME/.cargo/env"
-              cargo build --locked --release
-              binary=target/release/rdp-web-gateway
-              max_glibc=$(readelf --version-info "$binary" \
-                | grep -oE "GLIBC_[0-9.]+" | sort -Vu | tail -n 1 || true)
-              echo "Maximum required glibc: ${max_glibc:-none}"
-              if [[ -n "$max_glibc" ]] \
-                && [[ "$(printf "%s\n" "$max_glibc" GLIBC_2.17 | sort -V | tail -n 1)" != GLIBC_2.17 ]]; then
-                echo "Binary requires glibc newer than CentOS 7 (2.17)." >&2
-                exit 1
-              fi
-            '
-      - name: Package CentOS 7 Linux binary
-        run: |
-          mkdir -p package dist
-          cp target/release/rdp-web-gateway package/
-          cp README.md LICENSE package/
-          tar -czf dist/rdp-web-gateway-linux-centos7-x86_64.tar.gz -C package .
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install musl linker
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build and package static musl binary
+        run: ./scripts/package-linux-musl.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: rdp-web-gateway-linux-centos7-x86_64
+          name: rdp-web-gateway-linux-musl-x86_64
           path: dist/*
           if-no-files-found: error
           retention-days: 14
