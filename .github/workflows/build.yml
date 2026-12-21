@@ -27,24 +27,10 @@ jobs:
 
   package:
     needs: check
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-22.04
-            platform: linux
-          - os: macos-latest
-            platform: macos
-          - os: windows-latest
-            platform: windows
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        if: matrix.platform != 'linux'
-      - name: Build Linux binary with glibc 2.17 compatibility
-        if: matrix.platform == 'linux'
-        shell: bash
+      - name: Build Linux binary with CentOS 7 glibc compatibility
         run: |
           docker run --rm \
             --volume "$GITHUB_WORKSPACE:/workspace" \
@@ -57,32 +43,25 @@ jobs:
                 | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
               source "$HOME/.cargo/env"
               cargo build --locked --release
-              max_glibc=$(readelf --version-info target/release/rdp-web-gateway \
-                | grep -oE "GLIBC_[0-9.]+" | sort -Vu | tail -n 1)
+              binary=target/release/rdp-web-gateway
+              max_glibc=$(readelf --version-info "$binary" \
+                | grep -oE "GLIBC_[0-9.]+" | sort -Vu | tail -n 1 || true)
               echo "Maximum required glibc: ${max_glibc:-none}"
+              if [[ -n "$max_glibc" ]] \
+                && [[ "$(printf "%s\n" "$max_glibc" GLIBC_2.17 | sort -V | tail -n 1)" != GLIBC_2.17 ]]; then
+                echo "Binary requires glibc newer than CentOS 7 (2.17)." >&2
+                exit 1
+              fi
             '
-      - name: Build release binary
-        if: matrix.platform != 'linux'
-        run: cargo build --locked --release
-      - name: Package Unix binary
-        if: runner.os != 'Windows'
-        shell: bash
+      - name: Package CentOS 7 Linux binary
         run: |
           mkdir -p package dist
-          cp "target/release/rdp-web-gateway" package/
+          cp target/release/rdp-web-gateway package/
           cp README.md LICENSE package/
-          tar -czf "dist/rdp-web-gateway-${{ matrix.platform }}.tar.gz" -C package .
-      - name: Package Windows binary
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force package, dist | Out-Null
-          Copy-Item target/release/rdp-web-gateway.exe package/
-          Copy-Item README.md, LICENSE package/
-          Compress-Archive -Path package/* -DestinationPath dist/rdp-web-gateway-windows.zip
+          tar -czf dist/rdp-web-gateway-linux-centos7-x86_64.tar.gz -C package .
       - uses: actions/upload-artifact@v4
         with:
-          name: rdp-web-gateway-${{ matrix.platform }}
+          name: rdp-web-gateway-linux-centos7-x86_64
           path: dist/*
           if-no-files-found: error
           retention-days: 14
