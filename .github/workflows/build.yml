@@ -27,31 +27,64 @@ jobs:
 
   package:
     needs: check
-    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            platform: linux
+          - os: macos-latest
+            platform: macos
+          - os: windows-latest
+            platform: windows
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install musl linker
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - name: Build and package static musl binary
-        run: ./scripts/package-linux-musl.sh
-      - name: Verify package contains only the executable
+        if: matrix.platform != 'linux'
+      - name: Build Linux binary with glibc 2.17 compatibility
+        if: matrix.platform == 'linux'
+        shell: bash
         run: |
-          archive="dist/rdp-web-gateway-linux-musl-x86_64.tar.gz"
-          entries="$(tar -tzf "$archive")"
-          if [[ "$entries" != "rdp-web-gateway" ]]; then
-            echo "Unexpected archive entries: $entries" >&2
-            exit 1
-          fi
-          rm -rf package-check
-          mkdir package-check
-          tar -xzf "$archive" -C package-check
-          test -f package-check/rdp-web-gateway
-          test -x package-check/rdp-web-gateway
-          file package-check/rdp-web-gateway
+          docker run --rm \
+            --volume "$GITHUB_WORKSPACE:/workspace" \
+            --workdir /workspace \
+            quay.io/pypa/manylinux2014_x86_64:latest \
+            bash -c '
+              set -euo pipefail
+              export PATH="/opt/rh/devtoolset-10/root/usr/bin:$PATH"
+              curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs \
+                | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
+              source "$HOME/.cargo/env"
+              cargo build --locked --release
+              max_glibc=$(readelf --version-info target/release/rdp-web-gateway \
+                | grep -oE "GLIBC_[0-9.]+" | sort -Vu | tail -n 1)
+              echo "Maximum required glibc: ${max_glibc:-none}"
+            '
+      - name: Build release binary
+        if: matrix.platform != 'linux'
+        run: cargo build --locked --release
+      - name: Package Unix binary only
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p package dist
+          cp "target/release/rdp-web-gateway" package/
+          tar -czf "dist/rdp-web-gateway-${{ matrix.platform }}.tar.gz" -C package rdp-web-gateway
+          test "$(tar -tzf "dist/rdp-web-gateway-${{ matrix.platform }}.tar.gz")" = "rdp-web-gateway"
+      - name: Package Windows binary only
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force package, dist | Out-Null
+          Copy-Item target/release/rdp-web-gateway.exe package/
+          Compress-Archive -Path package/rdp-web-gateway.exe -DestinationPath dist/rdp-web-gateway-windows.zip
+          if ((Get-ChildItem -File package).Count -ne 1) {
+            throw "Unexpected files in package directory"
+          }
       - uses: actions/upload-artifact@v4
         with:
-          name: rdp-web-gateway-linux-musl-x86_64
+          name: rdp-web-gateway-${{ matrix.platform }}
           path: dist/*
           if-no-files-found: error
           retention-days: 14
@@ -79,9 +112,9 @@ jobs:
             exit 1
           fi
           if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" release-assets/*.tar.gz --clobber --repo "$GITHUB_REPOSITORY"
+            gh release upload "$RELEASE_TAG" release-assets/* --clobber --repo "$GITHUB_REPOSITORY"
           else
-            gh release create "$RELEASE_TAG" release-assets/*.tar.gz \
+            gh release create "$RELEASE_TAG" release-assets/* \
               --title "$RELEASE_TAG" \
               --generate-notes \
               --target "$GITHUB_SHA" \

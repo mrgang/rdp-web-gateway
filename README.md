@@ -209,17 +209,11 @@ cargo build --release
 
 ## GitHub Actions 打包
 
-每次推送提交或手动触发 Actions 时，工作流会运行格式检查、测试和 Clippy，并为 Linux x86_64 构建压缩包。Linux 包使用 musl 静态链接，不依赖目标服务器上的 glibc 版本。可在 GitHub 仓库的 Actions 运行记录中下载构建产物。
+每次推送提交或手动触发 Actions 时，工作流会运行格式检查、测试和 Clippy，并为 Linux、macOS、Windows 构建发布包。Linux x86_64 包在 `manylinux2014` 容器中构建，兼容 glibc 2.17（CentOS 7 及以上）；各平台压缩包内仅包含可执行二进制文件，可在 GitHub 仓库的 Actions 运行记录中下载构建产物。
 
-Linux 发布包使用静态 musl 链接，可在 Rocky Linux 8 等 x86_64 Linux 发行版上运行。也可以在本机交叉编译并打包；需安装 Rust、tar、file，以及 `musl-gcc`（Linux）或 Zig（macOS/Linux）：
+若服务器本机访问 `/healthz` 正常、外部仍连接不上，通常需要检查服务器防火墙与云平台入站规则。
 
-```bash
-./scripts/package-linux-musl.sh
-```
-
-脚本会生成 `dist/rdp-web-gateway-linux-musl-x86_64.tar.gz`，并验证生成的是静态链接二进制。若服务器本机访问 `/healthz` 正常、外部仍连接不上，通常需要检查服务器防火墙与云平台入站规则。
-
-推送 `v` 开头的版本标签会自动创建 GitHub Release 并附上 Linux 压缩包。也可以手动运行 Actions，在 `release_tag` 输入框填写版本标签（例如 `v1.0.3`）来发布；留空时只构建下载包：
+推送 `v` 开头的版本标签会自动创建 GitHub Release 并附上各平台压缩包。也可以手动运行 Actions，在 `release_tag` 输入框填写版本标签（例如 `v1.0.3`）来发布；留空时只构建下载包：
 
 ```bash
 git tag v0.1.1
