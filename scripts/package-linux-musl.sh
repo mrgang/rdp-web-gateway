@@ -22,19 +22,22 @@ for tool in rustup tar file; do
   fi
 done
 
+# 显式启用 crt-static：部分 musl-gcc 环境默认产出动态链接 musl 的 PIE，
+# 不满足 CentOS 7 等无 musl 动态库环境的静态发布要求。
+static_crt="-C target-feature=+crt-static"
 if command -v musl-gcc >/dev/null 2>&1; then
   linker="$(command -v musl-gcc)"
   cc="$linker"
   ar="$(command -v ar)"
   ranlib="$(command -v ranlib)"
-  rustflags=""
+  rustflags="$static_crt"
 elif command -v zig >/dev/null 2>&1; then
   zig="$(command -v zig)"
   linker="$tools_dir/zig-cc"
   cc="$linker"
   ar="$tools_dir/zig-ar"
   ranlib="$tools_dir/zig-ranlib"
-  rustflags="-C link-self-contained=no"
+  rustflags="-C link-self-contained=no $static_crt"
   cat > "$linker" <<EOF
 #!/usr/bin/env bash
 args=()
