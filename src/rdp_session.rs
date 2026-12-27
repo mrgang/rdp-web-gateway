@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use ironrdp_client::config::{ConfigBuilder, Destination};
@@ -9,12 +10,24 @@ use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
 use smallvec::SmallVec;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
+use crate::protocol::{
+    ByteReader, ServerEvent, StatusEvent, C2S_KEYDOWN, C2S_KEYUP, C2S_MOUSEDOWN, C2S_MOUSEMOVE,
+    C2S_MOUSEUP, C2S_SPECIAL, C2S_TEXT, C2S_WHEEL, SPECIAL_CTRL_ALT_DEL, STATUS_DESKTOP_READY,
+    STATUS_RDP_CONNECT_FAILED, STATUS_RDP_INIT_FAILED, STATUS_RDP_PANIC, STATUS_RDP_TERMINATED,
+};
 use crate::{
     best_encode, code_is_extended, code_to_scancode, EncodedBlock, EncodedFrame, EncodingOpts,
     SessionState,
 };
 
 const TILE: u32 = 64;
+/// 合并脏块时单个矩形的最大边长（以图块数计），避免合并出过大的单张图片。
+const MAX_MERGE_TILES: u32 = 8;
+/// 增量帧攒帧窗口：把同一轮桌面刷新的多个 GraphicsUpdate 合成一帧下发，
+/// 避免局域网下肉眼可见的逐块/分片刷新。约等于 60Hz 一帧的时长。
+const COALESCE_WINDOW: Duration = Duration::from_millis(16);
+/// 单个攒帧窗口内最多合并的更新数，防止持续高频更新时无限等待。
+const MAX_COALESCE_UPDATES: usize = 8;
 
 #[derive(Clone)]
 pub struct ConnectParams {
@@ -39,7 +52,14 @@ impl SessionHandle {
 
     pub async fn stop(mut self) {
         let _ = self.stop_tx.send(());
-        self.thread.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = tokio::task::spawn_blocking(move || {
+                if thread.join().is_err() {
+                    log::error!("IronRDP 会话线程异常退出");
+                }
+            })
+            .await;
+        }
     }
 }
 
@@ -103,6 +123,7 @@ pub async fn start_session(
 
     let block_tx = state.block_tx.clone();
     let status_tx = state.status_tx.clone();
+    let panic_status_tx = state.status_tx.clone();
     let encoding_opts = state.encoding_opts.clone();
 
     let forward_task = tokio::spawn(async move {
@@ -112,18 +133,44 @@ pub async fn start_session(
     let thread = std::thread::Builder::new()
         .name("ironrdp-session".to_string())
         .spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
+            let rt = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .expect("build ironrdp runtime");
-            rt.block_on(async move {
-                tokio::select! {
-                    _ = run_client(client) => {}
-                    _ = stop_rx => {
-                        let _ = input_tx_for_stop.send(RdpInputEvent::Close);
-                    }
+            {
+                Ok(rt) => rt,
+                Err(err) => {
+                    log::error!("创建 IronRDP 运行时失败: {err}");
+                    let _ = panic_status_tx.send(ServerEvent::Status(StatusEvent::new(
+                        STATUS_RDP_INIT_FAILED,
+                        err.to_string(),
+                    )));
+                    return;
                 }
-            });
+            };
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                rt.block_on(async move {
+                    tokio::select! {
+                        _ = run_client(client) => {}
+                        _ = stop_rx => {
+                            let _ = input_tx_for_stop.send(RdpInputEvent::Close);
+                        }
+                    }
+                });
+            }));
+            if let Err(payload) = result {
+                let detail = if let Some(text) = payload.downcast_ref::<&str>() {
+                    (*text).to_string()
+                } else if let Some(text) = payload.downcast_ref::<String>() {
+                    text.clone()
+                } else {
+                    "unknown panic".to_string()
+                };
+                log::error!("IronRDP 会话线程 panic: {detail}");
+                let _ = panic_status_tx.send(ServerEvent::Status(StatusEvent::new(
+                    STATUS_RDP_PANIC,
+                    detail,
+                )));
+            }
         })?;
 
     drop(forward_task);
@@ -136,7 +183,7 @@ pub async fn start_session(
 }
 
 type BlockTx = mpsc::Sender<EncodedFrame>;
-type StatusTx = broadcast::Sender<String>;
+type StatusTx = broadcast::Sender<ServerEvent>;
 
 async fn forward_frames(
     mut out_rx: mpsc::Receiver<RdpOutputEvent>,
@@ -146,14 +193,49 @@ async fn forward_frames(
 ) {
     let mut prev: Option<(u32, u32, Vec<u32>)> = None;
     let mut ready = false;
+    let mut pending: Option<RdpOutputEvent> = None;
 
-    while let Some(event) = out_rx.recv().await {
+    loop {
+        let event = match pending.take() {
+            Some(event) => event,
+            None => {
+                let Some(event) = out_rx.recv().await else {
+                    break;
+                };
+                event
+            }
+        };
         match event {
             RdpOutputEvent::Image {
-                buffer,
-                width,
-                height,
+                mut buffer,
+                mut width,
+                mut height,
             } => {
+                // Image 携带完整帧缓冲：先排空已排队的旧帧，只保留最新一帧，
+                // 避免密集更新时编码积压拖慢 IronRDP 会话和输入响应。
+                let mut coalesced = 0usize;
+                loop {
+                    match out_rx.try_recv() {
+                        Ok(RdpOutputEvent::Image {
+                            buffer: newer,
+                            width: nw,
+                            height: nh,
+                        }) => {
+                            buffer = newer;
+                            width = nw;
+                            height = nh;
+                            coalesced += 1;
+                            if coalesced >= MAX_COALESCE_UPDATES {
+                                break;
+                            }
+                        }
+                        Ok(other) => {
+                            pending = Some(other);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
                 let w = width.get() as u32;
                 let h = height.get() as u32;
                 if w == 0 || h == 0 {
@@ -162,25 +244,75 @@ async fn forward_frames(
 
                 if !ready {
                     ready = true;
-                    let _ = status_tx.send(r#"{"type":"status","msg":"桌面已就绪"}"#.to_string());
+                    let _ = status_tx.send(ServerEvent::Status(StatusEvent::new(
+                        STATUS_DESKTOP_READY,
+                        "",
+                    )));
                 }
 
                 let size_changed = prev
                     .as_ref()
                     .is_none_or(|(pw, ph, p)| *pw != w || *ph != h || p.len() != buffer.len());
                 if size_changed {
-                    let msg = format!(r#"{{"type":"desktop_size","w":{},"h":{}}}"#, w, h);
-                    let _ = status_tx.send(msg);
+                    let _ = status_tx.send(ServerEvent::DesktopSize(w as u16, h as u16));
+                } else if pending.is_none() {
+                    // 增量帧再攒一个短窗口，把同一轮桌面刷新的多个 GraphicsUpdate
+                    // 合成一帧下发，避免局域网下肉眼可见的图块逐块渲染。
+                    let deadline = Instant::now() + COALESCE_WINDOW;
+                    while coalesced < MAX_COALESCE_UPDATES {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        match tokio::time::timeout(remaining, out_rx.recv()).await {
+                            Ok(Some(RdpOutputEvent::Image {
+                                buffer: newer,
+                                width: nw,
+                                height: nh,
+                            })) => {
+                                if nw != width || nh != height {
+                                    pending = Some(RdpOutputEvent::Image {
+                                        buffer: newer,
+                                        width: nw,
+                                        height: nh,
+                                    });
+                                    break;
+                                }
+                                buffer = newer;
+                                coalesced += 1;
+                            }
+                            Ok(Some(other)) => {
+                                pending = Some(other);
+                                break;
+                            }
+                            Ok(None) | Err(_) => break,
+                        }
+                    }
                 }
 
-                let blocks = diff_to_blocks(
-                    buffer.as_slice(),
-                    w,
-                    h,
-                    size_changed,
-                    prev.as_ref(),
-                    &encoding_opts,
-                );
+                let blocks_opts = encoding_opts.clone();
+                let prev_taken = prev.take();
+                let encoded = tokio::task::spawn_blocking(move || {
+                    let blocks = diff_to_blocks(
+                        buffer.as_slice(),
+                        w,
+                        h,
+                        size_changed,
+                        prev_taken.as_ref(),
+                        &blocks_opts,
+                    );
+                    (blocks, (w, h, buffer))
+                })
+                .await;
+                let (blocks, next_prev) = match encoded {
+                    Ok(result) => result,
+                    Err(err) => {
+                        log::error!("帧编码任务失败，下一帧将整屏重绘: {err}");
+                        prev = None;
+                        continue;
+                    }
+                };
+                prev = Some(next_prev);
                 if !blocks.is_empty()
                     && block_tx
                         .send(EncodedFrame {
@@ -193,28 +325,23 @@ async fn forward_frames(
                 {
                     break;
                 }
-                prev = Some((w, h, buffer));
             }
             RdpOutputEvent::ConnectionFailure(err) => {
                 let chain = error_chain(&err);
                 log::error!("❌ IronRDP 连接失败: {}", chain);
                 let short = chain.split(" <- ").next().unwrap_or(&chain);
-                let msg = serde_json::json!({
-                    "type": "error",
-                    "msg": format!("RDP 连接失败: {short}")
-                })
-                .to_string();
-                let _ = status_tx.send(msg);
+                let _ = status_tx.send(ServerEvent::Status(StatusEvent::new(
+                    STATUS_RDP_CONNECT_FAILED,
+                    short,
+                )));
                 break;
             }
             RdpOutputEvent::Terminated(reason) => {
                 log::warn!("🔌 IronRDP 会话结束: {:?}", reason);
-                let msg = serde_json::json!({
-                    "type": "error",
-                    "msg": format!("RDP 会话已断开: {reason:?}")
-                })
-                .to_string();
-                let _ = status_tx.send(msg);
+                let _ = status_tx.send(ServerEvent::Status(StatusEvent::new(
+                    STATUS_RDP_TERMINATED,
+                    format!("{reason:?}"),
+                )));
                 break;
             }
             RdpOutputEvent::PointerPosition { .. }
@@ -223,6 +350,133 @@ async fn forward_frames(
             | RdpOutputEvent::PointerBitmap(_) => {}
         }
     }
+}
+
+/// 返回图块内真正发生变化的像素边界 `[min_x, min_y, max_x, max_y]`（相对图块坐标，右/下开区间）。
+/// 整行未变化时用切片比较快速跳过，避免逐像素扫描干净区域。
+fn tile_dirty_bbox(
+    cur: &[u32],
+    old: &[u32],
+    stride: u32,
+    tx: u32,
+    ty: u32,
+    tw: u32,
+    th: u32,
+) -> Option<[u32; 4]> {
+    let mut min_x = tw;
+    let mut min_y = th;
+    let mut max_x = 0;
+    let mut max_y = 0;
+    for y in ty..ty + th {
+        let start = (y * stride + tx) as usize;
+        let end = start + tw as usize;
+        let cur_row = &cur[start..end];
+        let old_row = &old[start..end];
+        if cur_row == old_row {
+            continue;
+        }
+        for (x, (&c, &o)) in cur_row.iter().zip(old_row.iter()).enumerate() {
+            if c != o {
+                let x = x as u32;
+                let dy = y - ty;
+                min_x = min_x.min(x);
+                max_x = max_x.max(x + 1);
+                min_y = min_y.min(dy);
+                max_y = max_y.max(dy + 1);
+            }
+        }
+    }
+    (max_x > 0).then_some([min_x, min_y, max_x, max_y])
+}
+
+fn rect_rgba(cur: &[u32], stride: u32, x: u32, y: u32, w: u32, h: u32) -> Vec<u8> {
+    let mut rgba = Vec::with_capacity((w as usize) * (h as usize) * 4);
+    for row in y..y + h {
+        let base = (row * stride + x) as usize;
+        for px in &cur[base..base + w as usize] {
+            rgba.push(((px >> 16) & 0xFF) as u8);
+            rgba.push(((px >> 8) & 0xFF) as u8);
+            rgba.push((px & 0xFF) as u8);
+            rgba.push(255);
+        }
+    }
+    rgba
+}
+
+/// (x, y, w, h, RGBA 像素)
+type RgbaRect = (u32, u32, u32, u32, Vec<u8>);
+
+/// 面积较大且有多块时并行编码，避免视频/大面积刷新时单线程成为帧率瓶颈。
+/// 按原始下标回填，保证输出图块顺序稳定。
+fn encode_rects_parallel(rects: Vec<RgbaRect>, opts: &EncodingOpts) -> Vec<EncodedBlock> {
+    let pixels: u64 = rects
+        .iter()
+        .map(|&(_, _, w, h, _)| u64::from(w) * u64::from(h))
+        .sum();
+    let workers = if rects.len() >= 2 && pixels >= 200_000 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .clamp(2, 6)
+            .min(rects.len())
+    } else {
+        1
+    };
+    let indexed: Vec<(usize, RgbaRect)> = rects.into_iter().enumerate().collect();
+    let chunk_size = indexed.len().div_ceil(workers);
+    let slots = std::sync::Mutex::new(vec![None; indexed.len()]);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for chunk in indexed.chunks(chunk_size) {
+            let slots = &slots;
+            handles.push(scope.spawn(move || {
+                for (idx, (x, y, w, h, rgba)) in chunk {
+                    match best_encode(rgba, *w, *h, opts) {
+                        Ok(mut block) => {
+                            block.x = *x;
+                            block.y = *y;
+                            slots.lock().unwrap()[*idx] = Some(block);
+                        }
+                        Err(err) => log::warn!("图块编码失败 ({x},{y} {w}x{h}): {err}"),
+                    }
+                }
+            }));
+        }
+        for handle in handles {
+            let _ = handle.join();
+        }
+    });
+    slots.into_inner().unwrap().into_iter().flatten().collect()
+}
+
+/// 整屏首帧编码为单张图：编码器调用次数与浏览器解码次数最少，且压缩率最高。
+/// 仅当桌面尺寸超过协议 u16 坐标上限时才退化为 64×64 分块。
+fn full_frame_blocks(
+    cur: &[u32],
+    w: u32,
+    h: u32,
+    opts: &EncodingOpts,
+    out: &mut Vec<EncodedBlock>,
+) {
+    if w <= u16::MAX as u32 && h <= u16::MAX as u32 {
+        let rgba = rect_rgba(cur, w, 0, 0, w, h);
+        if let Ok(mut block) = best_encode(&rgba, w, h, opts) {
+            block.x = 0;
+            block.y = 0;
+            out.push(block);
+        }
+        return;
+    }
+
+    let mut rects = Vec::new();
+    for ty in (0..h).step_by(TILE as usize) {
+        for tx in (0..w).step_by(TILE as usize) {
+            let tw = TILE.min(w - tx);
+            let th = TILE.min(h - ty);
+            rects.push((tx, ty, tw, th, rect_rgba(cur, w, tx, ty, tw, th)));
+        }
+    }
+    out.extend(encode_rects_parallel(rects, opts));
 }
 
 fn diff_to_blocks(
@@ -236,12 +490,7 @@ fn diff_to_blocks(
     let mut out = Vec::new();
 
     if full {
-        let rgba = pixels_to_rgba(cur);
-        if let Ok(mut block) = best_encode(&rgba, w, h, opts) {
-            block.x = 0;
-            block.y = 0;
-            out.push(block);
-        }
+        full_frame_blocks(cur, w, h, opts, &mut out);
         return out;
     }
 
@@ -252,117 +501,97 @@ fn diff_to_blocks(
         return out;
     }
 
-    for ty in (0..h).step_by(TILE as usize) {
-        for tx in (0..w).step_by(TILE as usize) {
-            let tw = TILE.min(w - tx);
-            let th = TILE.min(h - ty);
-            let mut dirty = false;
-            'scan: for y in ty..ty + th {
-                let base = (y * w + tx) as usize;
-                for x in 0..tw as usize {
-                    if old[base + x] != cur[base + x] {
-                        dirty = true;
-                        break 'scan;
-                    }
-                }
+    let cols = w.div_ceil(TILE);
+    let rows = h.div_ceil(TILE);
+    let mut bboxes = vec![[0u32; 4]; (cols * rows) as usize];
+    let mut any_dirty = false;
+    for ty in 0..rows {
+        let y0 = ty * TILE;
+        let th = TILE.min(h - y0);
+        for tx in 0..cols {
+            let x0 = tx * TILE;
+            let tw = TILE.min(w - x0);
+            if let Some(bbox) = tile_dirty_bbox(cur, old, w, x0, y0, tw, th) {
+                bboxes[(ty * cols + tx) as usize] = bbox;
+                any_dirty = true;
             }
-            if !dirty {
+        }
+    }
+    if !any_dirty {
+        return out;
+    }
+
+    let is_dirty = |i: usize| bboxes[i][2] > 0;
+    let mut covered = vec![false; bboxes.len()];
+    let mut rects = Vec::new();
+    for ty in 0..rows {
+        for tx in 0..cols {
+            let idx = (ty * cols + tx) as usize;
+            if !is_dirty(idx) || covered[idx] {
                 continue;
             }
 
-            let mut rgba = Vec::with_capacity((tw * th * 4) as usize);
-            for y in ty..ty + th {
-                let base = (y * w + tx) as usize;
-                for x in 0..tw as usize {
-                    let px = cur[base + x];
-                    rgba.push(((px >> 16) & 0xFF) as u8);
-                    rgba.push(((px >> 8) & 0xFF) as u8);
-                    rgba.push((px & 0xFF) as u8);
-                    rgba.push(255);
+            let mut mw = 1;
+            while mw < MAX_MERGE_TILES && tx + mw < cols {
+                let next = (ty * cols + tx + mw) as usize;
+                if !is_dirty(next) || covered[next] {
+                    break;
+                }
+                mw += 1;
+            }
+            let mut mh = 1;
+            while mh < MAX_MERGE_TILES && ty + mh < rows {
+                let row_ok = (tx..tx + mw).all(|x| {
+                    let i = ((ty + mh) * cols + x) as usize;
+                    is_dirty(i) && !covered[i]
+                });
+                if !row_ok {
+                    break;
+                }
+                mh += 1;
+            }
+
+            // 合并组内只取真正变化像素的并集边界，避免把干净像素一并编码
+            let mut x0 = u32::MAX;
+            let mut y0 = u32::MAX;
+            let mut x1 = 0u32;
+            let mut y1 = 0u32;
+            for y in ty..ty + mh {
+                for x in tx..tx + mw {
+                    let i = (y * cols + x) as usize;
+                    covered[i] = true;
+                    let b = bboxes[i];
+                    x0 = x0.min(x * TILE + b[0]);
+                    y0 = y0.min(y * TILE + b[1]);
+                    x1 = x1.max(x * TILE + b[2]);
+                    y1 = y1.max(y * TILE + b[3]);
                 }
             }
-            if let Ok(mut block) = best_encode(&rgba, tw, th, opts) {
-                block.x = tx;
-                block.y = ty;
-                out.push(block);
-            }
+            rects.push((
+                x0,
+                y0,
+                x1 - x0,
+                y1 - y0,
+                rect_rgba(cur, w, x0, y0, x1 - x0, y1 - y0),
+            ));
         }
     }
-    out
+    encode_rects_parallel(rects, opts)
 }
 
-fn pixels_to_rgba(pixels: &[u32]) -> Vec<u8> {
-    let mut rgba = Vec::with_capacity(pixels.len() * 4);
-    for &px in pixels {
-        rgba.push(((px >> 16) & 0xFF) as u8);
-        rgba.push(((px >> 8) & 0xFF) as u8);
-        rgba.push((px & 0xFF) as u8);
-        rgba.push(255);
-    }
-    rgba
-}
-
-pub fn json_to_input(txt: &str, tx: &mpsc::UnboundedSender<RdpInputEvent>) -> Result<(), String> {
-    let msg: serde_json::Value = serde_json::from_str(txt).map_err(|e| e.to_string())?;
-    let t = msg.get("type").and_then(|v| v.as_str()).unwrap_or("");
+/// 解析客户端二进制输入帧并转发给 IronRDP。
+pub fn binary_to_input(
+    msg: &[u8],
+    tx: &mpsc::UnboundedSender<RdpInputEvent>,
+) -> Result<(), String> {
+    let mut cur = ByteReader::new(msg);
+    let tag = cur.u8()?;
     let mut events: SmallVec<[FastPathInputEvent; 2]> = SmallVec::new();
 
-    match t {
-        "keydown" | "keyup" => {
-            let key_flags = if t == "keyup" {
-                KeyboardFlags::RELEASE
-            } else {
-                KeyboardFlags::empty()
-            };
-            let code = msg.get("code").and_then(|v| v.as_str()).unwrap_or("");
-            let key = msg.get("key").and_then(|v| v.as_str()).unwrap_or("");
-            let sc_raw = msg.get("scancode").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-            let sc = if sc_raw > 0 {
-                sc_raw
-            } else {
-                code_to_scancode(code)
-            };
-            let ch = key.chars().next().unwrap_or('\0');
-            let ctrl_key = msg
-                .get("ctrlKey")
-                .and_then(|value| value.as_bool())
-                .unwrap_or(false);
-            let alt_key = msg
-                .get("altKey")
-                .and_then(|value| value.as_bool())
-                .unwrap_or(false);
-            let meta_key = msg
-                .get("metaKey")
-                .and_then(|value| value.as_bool())
-                .unwrap_or(false);
-            let alt_graph = msg
-                .get("altGraph")
-                .and_then(|value| value.as_bool())
-                .unwrap_or(false);
-            let is_shortcut = !alt_graph && (ctrl_key || alt_key || meta_key);
-            let unicode =
-                if !is_shortcut && ch != '\0' && !ch.is_control() && key.chars().count() == 1 {
-                    ch as u32
-                } else {
-                    0
-                };
-
-            if unicode > 0 && unicode <= u16::MAX as u32 {
-                events.push(FastPathInputEvent::UnicodeKeyboardEvent(
-                    key_flags,
-                    unicode as u16,
-                ));
-            } else if sc > 0 && sc <= u8::MAX as u32 {
-                let mut scan_flags = key_flags;
-                if code_is_extended(code, key) {
-                    scan_flags |= KeyboardFlags::EXTENDED;
-                }
-                events.push(FastPathInputEvent::KeyboardEvent(scan_flags, sc as u8));
-            }
-        }
-        "mousemove" => {
-            let x = msg.get("x").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
-            let y = msg.get("y").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+    match tag {
+        C2S_MOUSEMOVE => {
+            let x = cur.u16()?;
+            let y = cur.u16()?;
             events.push(FastPathInputEvent::MouseEvent(MousePdu {
                 flags: PointerFlags::MOVE,
                 number_of_wheel_rotation_units: 0,
@@ -370,17 +599,16 @@ pub fn json_to_input(txt: &str, tx: &mpsc::UnboundedSender<RdpInputEvent>) -> Re
                 y_position: y,
             }));
         }
-        "mousedown" | "mouseup" => {
-            let down = t == "mousedown";
-            let button = msg.get("button").and_then(|v| v.as_u64()).unwrap_or(0);
-            let x = msg.get("x").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
-            let y = msg.get("y").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+        C2S_MOUSEDOWN | C2S_MOUSEUP => {
+            let button = cur.u8()?;
+            let x = cur.u16()?;
+            let y = cur.u16()?;
             let mut flags = match button {
                 1 => PointerFlags::MIDDLE_BUTTON_OR_WHEEL,
                 2 => PointerFlags::RIGHT_BUTTON,
                 _ => PointerFlags::LEFT_BUTTON,
             };
-            if down {
+            if tag == C2S_MOUSEDOWN {
                 flags |= PointerFlags::DOWN;
             }
             events.push(FastPathInputEvent::MouseEvent(MousePdu {
@@ -390,21 +618,46 @@ pub fn json_to_input(txt: &str, tx: &mpsc::UnboundedSender<RdpInputEvent>) -> Re
                 y_position: y,
             }));
         }
-        "wheel" => {
-            let scroll = msg.get("wheel").and_then(|v| v.as_i64()).unwrap_or(0) as i16;
-            let x = msg.get("x").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
-            let y = msg.get("y").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
-            let flags = PointerFlags::VERTICAL_WHEEL;
+        C2S_WHEEL => {
+            let scroll = cur.i16()?;
+            let x = cur.u16()?;
+            let y = cur.u16()?;
             events.push(FastPathInputEvent::MouseEvent(MousePdu {
-                flags,
+                flags: PointerFlags::VERTICAL_WHEEL,
                 number_of_wheel_rotation_units: scroll,
                 x_position: x,
                 y_position: y,
             }));
         }
-        "special" => {
-            let cmd = msg.get("cmd").and_then(|v| v.as_str()).unwrap_or("");
-            if matches!(cmd, "ctrraltdel" | "ctrlaltdel" | "cad") {
+        C2S_KEYDOWN | C2S_KEYUP => {
+            let unicode = cur.u16()?;
+            let code_len = cur.u8()? as usize;
+            let code = std::str::from_utf8(cur.bytes(code_len)?)
+                .map_err(|e| format!("无效的按键 code: {e}"))?;
+            let key_len = cur.u8()? as usize;
+            let key = std::str::from_utf8(cur.bytes(key_len)?)
+                .map_err(|e| format!("无效的按键 key: {e}"))?;
+            let key_flags = if tag == C2S_KEYUP {
+                KeyboardFlags::RELEASE
+            } else {
+                KeyboardFlags::empty()
+            };
+            if unicode > 0 {
+                events.push(FastPathInputEvent::UnicodeKeyboardEvent(key_flags, unicode));
+            } else {
+                let sc = code_to_scancode(code);
+                if sc > 0 && sc <= u8::MAX as u32 {
+                    let mut scan_flags = key_flags;
+                    if code_is_extended(code, key) {
+                        scan_flags |= KeyboardFlags::EXTENDED;
+                    }
+                    events.push(FastPathInputEvent::KeyboardEvent(scan_flags, sc as u8));
+                }
+            }
+        }
+        C2S_SPECIAL => {
+            let cmd = cur.u8()?;
+            if cmd == SPECIAL_CTRL_ALT_DEL {
                 for (sc, down) in [
                     (0x1D_u8, true),
                     (0x38, true),
@@ -422,6 +675,24 @@ pub fn json_to_input(txt: &str, tx: &mpsc::UnboundedSender<RdpInputEvent>) -> Re
                 }
             }
         }
+        C2S_TEXT => {
+            let len = cur.u16()? as usize;
+            let text =
+                std::str::from_utf8(cur.bytes(len)?).map_err(|e| format!("无效的文本输入: {e}"))?;
+            for ch in text.chars() {
+                let cp = ch as u32;
+                if (0x20..=0xFFFF).contains(&cp) && cp != 0x7F {
+                    events.push(FastPathInputEvent::UnicodeKeyboardEvent(
+                        KeyboardFlags::empty(),
+                        cp as u16,
+                    ));
+                    events.push(FastPathInputEvent::UnicodeKeyboardEvent(
+                        KeyboardFlags::RELEASE,
+                        cp as u16,
+                    ));
+                }
+            }
+        }
         _ => return Ok(()),
     }
 
@@ -435,21 +706,39 @@ pub fn json_to_input(txt: &str, tx: &mpsc::UnboundedSender<RdpInputEvent>) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::{Codec, BLOCK_CODEC_PNG};
+
+    fn key_frame(tag: u8, unicode: u16, code: &str, key: &str) -> Vec<u8> {
+        let mut msg = vec![tag];
+        msg.extend_from_slice(&unicode.to_le_bytes());
+        msg.push(code.len() as u8);
+        msg.extend_from_slice(code.as_bytes());
+        msg.push(key.len() as u8);
+        msg.extend_from_slice(key.as_bytes());
+        msg
+    }
+
+    fn mouse_frame(tag: u8, button: u8, x: u16, y: u16) -> Vec<u8> {
+        let mut msg = vec![tag, button];
+        msg.extend_from_slice(&x.to_le_bytes());
+        msg.extend_from_slice(&y.to_le_bytes());
+        msg
+    }
+
+    fn wheel_frame(delta: i16, x: u16, y: u16) -> Vec<u8> {
+        let mut msg = vec![C2S_WHEEL];
+        msg.extend_from_slice(&delta.to_le_bytes());
+        msg.extend_from_slice(&x.to_le_bytes());
+        msg.extend_from_slice(&y.to_le_bytes());
+        msg
+    }
 
     #[test]
     fn control_shortcut_uses_physical_scancodes() {
         let (tx, mut rx) = mpsc::unbounded_channel();
-
-        json_to_input(
-            r#"{"type":"keydown","code":"KeyC","key":"c","ctrlKey":true}"#,
-            &tx,
-        )
-        .unwrap();
-        json_to_input(
-            r#"{"type":"keyup","code":"KeyC","key":"c","ctrlKey":true}"#,
-            &tx,
-        )
-        .unwrap();
+        // 前端在 ctrl/alt/meta 组合下把 unicode 置 0，服务端按物理扫描码发送
+        binary_to_input(&key_frame(C2S_KEYDOWN, 0, "KeyC", "c"), &tx).unwrap();
+        binary_to_input(&key_frame(C2S_KEYUP, 0, "KeyC", "c"), &tx).unwrap();
 
         let Some(RdpInputEvent::FastPath(down)) = rx.try_recv().ok() else {
             panic!("expected keydown event");
@@ -467,11 +756,7 @@ mod tests {
             [FastPathInputEvent::KeyboardEvent(flags, 0x2E)] if flags == &KeyboardFlags::RELEASE
         ));
 
-        json_to_input(
-            r#"{"type":"keydown","code":"KeyV","key":"v","ctrlKey":true}"#,
-            &tx,
-        )
-        .unwrap();
+        binary_to_input(&key_frame(C2S_KEYDOWN, 0, "KeyV", "v"), &tx).unwrap();
         let Some(RdpInputEvent::FastPath(paste)) = rx.try_recv().ok() else {
             panic!("expected Ctrl+V event");
         };
@@ -485,12 +770,7 @@ mod tests {
     fn plain_text_keeps_unicode_input() {
         let (tx, mut rx) = mpsc::unbounded_channel();
 
-        json_to_input(
-            r#"{"type":"keydown","code":"KeyA","key":"a","ctrlKey":false}"#,
-            &tx,
-        )
-        .unwrap();
-
+        binary_to_input(&key_frame(C2S_KEYDOWN, 'a' as u16, "KeyA", "a"), &tx).unwrap();
         let Some(RdpInputEvent::FastPath(events)) = rx.try_recv().ok() else {
             panic!("expected unicode input event");
         };
@@ -500,16 +780,12 @@ mod tests {
                 if flags.is_empty() && *code == 'a' as u16
         ));
 
-        json_to_input(
-            r#"{"type":"keydown","code":"KeyQ","key":"@","ctrlKey":true,"altKey":true,"altGraph":true}"#,
-            &tx,
-        )
-        .unwrap();
-        let Some(RdpInputEvent::FastPath(alt_graph_events)) = rx.try_recv().ok() else {
+        binary_to_input(&key_frame(C2S_KEYDOWN, '@' as u16, "KeyQ", "@"), &tx).unwrap();
+        let Some(RdpInputEvent::FastPath(events)) = rx.try_recv().ok() else {
             panic!("expected AltGraph text input event");
         };
         assert!(matches!(
-            alt_graph_events.as_slice(),
+            events.as_slice(),
             [FastPathInputEvent::UnicodeKeyboardEvent(flags, code)]
                 if flags.is_empty() && *code == '@' as u16
         ));
@@ -524,27 +800,18 @@ mod tests {
             ("Numpad8", "ArrowUp", 0x48),
             ("NumpadEnter", "Enter", 0x1C),
         ] {
-            for event_type in ["keydown", "keyup"] {
-                json_to_input(
-                    &format!(
-                        r#"{{"type":"{event_type}","code":"{code}","key":"{key}","ctrlKey":false}}"#
-                    ),
-                    &tx,
-                )
-                .unwrap();
-
+            for (tag, expected_flags) in [
+                (C2S_KEYDOWN, KeyboardFlags::EXTENDED),
+                (C2S_KEYUP, KeyboardFlags::RELEASE | KeyboardFlags::EXTENDED),
+            ] {
+                binary_to_input(&key_frame(tag, 0, code, key), &tx).unwrap();
                 let Some(RdpInputEvent::FastPath(events)) = rx.try_recv().ok() else {
-                    panic!("expected keyboard event for {code} {event_type}");
-                };
-                let expected_flags = if event_type == "keyup" {
-                    KeyboardFlags::RELEASE | KeyboardFlags::EXTENDED
-                } else {
-                    KeyboardFlags::EXTENDED
+                    panic!("expected keyboard event for {code}");
                 };
                 assert!(matches!(
                     events.as_slice(),
-                    [FastPathInputEvent::KeyboardEvent(flags, code)]
-                        if *flags == expected_flags && *code == scancode
+                    [FastPathInputEvent::KeyboardEvent(flags, sc)]
+                        if *flags == expected_flags && *sc == scancode
                 ));
             }
         }
@@ -554,12 +821,7 @@ mod tests {
     fn shifted_symbols_are_sent_as_unicode_input() {
         let (tx, mut rx) = mpsc::unbounded_channel();
 
-        json_to_input(
-            r#"{"type":"keydown","code":"Digit1","key":"!","shiftKey":true}"#,
-            &tx,
-        )
-        .unwrap();
-
+        binary_to_input(&key_frame(C2S_KEYDOWN, '!' as u16, "Digit1", "!"), &tx).unwrap();
         let Some(RdpInputEvent::FastPath(events)) = rx.try_recv().ok() else {
             panic!("expected shifted symbol input");
         };
@@ -571,7 +833,162 @@ mod tests {
     }
 
     #[test]
-    fn diff_encodes_changed_64_pixel_tiles() {
+    fn text_frame_emits_unicode_events_for_each_character() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let text = "a中";
+        let mut msg = vec![C2S_TEXT];
+        msg.extend_from_slice(&(text.len() as u16).to_le_bytes());
+        msg.extend_from_slice(text.as_bytes());
+
+        binary_to_input(&msg, &tx).unwrap();
+        let Some(RdpInputEvent::FastPath(events)) = rx.try_recv().ok() else {
+            panic!("expected text input events");
+        };
+        assert_eq!(events.len(), 4);
+        assert!(matches!(
+            events.as_slice(),
+            [
+                FastPathInputEvent::UnicodeKeyboardEvent(d0, 0x61),
+                FastPathInputEvent::UnicodeKeyboardEvent(u0, 0x61),
+                FastPathInputEvent::UnicodeKeyboardEvent(d1, 0x4E2D),
+                FastPathInputEvent::UnicodeKeyboardEvent(u1, 0x4E2D),
+            ] if d0.is_empty()
+                && u0 == &KeyboardFlags::RELEASE
+                && d1.is_empty()
+                && u1 == &KeyboardFlags::RELEASE
+        ));
+    }
+
+    #[test]
+    fn special_frame_sends_ctrl_alt_del_sequence() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        binary_to_input(&[C2S_SPECIAL, SPECIAL_CTRL_ALT_DEL], &tx).unwrap();
+        let Some(RdpInputEvent::FastPath(events)) = rx.try_recv().ok() else {
+            panic!("expected cad events");
+        };
+        let codes: Vec<_> = events
+            .iter()
+            .map(|event| match event {
+                FastPathInputEvent::KeyboardEvent(flags, sc) => {
+                    (*sc, flags.contains(KeyboardFlags::RELEASE))
+                }
+                _ => panic!("unexpected event"),
+            })
+            .collect();
+        assert_eq!(
+            codes,
+            [
+                (0x1D, false),
+                (0x38, false),
+                (0x53, false),
+                (0x53, true),
+                (0x38, true),
+                (0x1D, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn mouse_events_map_buttons_and_wheel() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        binary_to_input(&mouse_frame(C2S_MOUSEDOWN, 2, 10, 20), &tx).unwrap();
+        let Some(RdpInputEvent::FastPath(events)) = rx.try_recv().ok() else {
+            panic!("expected mousedown event");
+        };
+        assert!(matches!(
+            events.as_slice(),
+            [FastPathInputEvent::MouseEvent(pdu)]
+                if pdu.flags == (PointerFlags::RIGHT_BUTTON | PointerFlags::DOWN)
+                    && pdu.x_position == 10
+                    && pdu.y_position == 20
+        ));
+
+        binary_to_input(&mouse_frame(C2S_MOUSEUP, 2, 10, 20), &tx).unwrap();
+        let Some(RdpInputEvent::FastPath(events)) = rx.try_recv().ok() else {
+            panic!("expected mouseup event");
+        };
+        assert!(matches!(
+            events.as_slice(),
+            [FastPathInputEvent::MouseEvent(pdu)] if pdu.flags == PointerFlags::RIGHT_BUTTON
+        ));
+
+        binary_to_input(&wheel_frame(-1, 5, 6), &tx).unwrap();
+        let Some(RdpInputEvent::FastPath(events)) = rx.try_recv().ok() else {
+            panic!("expected wheel event");
+        };
+        assert!(matches!(
+            events.as_slice(),
+            [FastPathInputEvent::MouseEvent(pdu)]
+                if pdu.flags == PointerFlags::VERTICAL_WHEEL
+                    && pdu.number_of_wheel_rotation_units == -1
+                    && pdu.x_position == 5
+                    && pdu.y_position == 6
+        ));
+
+        binary_to_input(&wheel_frame(i16::MIN, 0, 0), &tx).unwrap();
+        let Some(RdpInputEvent::FastPath(events)) = rx.try_recv().ok() else {
+            panic!("expected wheel event");
+        };
+        assert!(matches!(
+            events.as_slice(),
+            [FastPathInputEvent::MouseEvent(pdu)]
+                if pdu.number_of_wheel_rotation_units == i16::MIN
+        ));
+    }
+
+    fn hex(bytes: &str) -> Vec<u8> {
+        (0..bytes.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&bytes[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn js_client_key_frames_match_server_parser() {
+        // 由前端 buildKeyFrame 在 Node 中实际生成的帧
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        binary_to_input(&hex("060000044b6579430163"), &tx).unwrap();
+        let Some(RdpInputEvent::FastPath(events)) = rx.try_recv().ok() else {
+            panic!("expected Ctrl+C keydown");
+        };
+        assert!(matches!(
+            events.as_slice(),
+            [FastPathInputEvent::KeyboardEvent(flags, 0x2E)] if flags.is_empty()
+        ));
+
+        binary_to_input(&hex("066100044b6579410161"), &tx).unwrap();
+        let Some(RdpInputEvent::FastPath(events)) = rx.try_recv().ok() else {
+            panic!("expected unicode a keydown");
+        };
+        assert!(matches!(
+            events.as_slice(),
+            [FastPathInputEvent::UnicodeKeyboardEvent(flags, 0x61)] if flags.is_empty()
+        ));
+
+        binary_to_input(&hex("070000074172726f775570074172726f775570"), &tx).unwrap();
+        let Some(RdpInputEvent::FastPath(events)) = rx.try_recv().ok() else {
+            panic!("expected ArrowUp keyup");
+        };
+        assert!(matches!(
+            events.as_slice(),
+            [FastPathInputEvent::KeyboardEvent(flags, 0x48)]
+                if *flags == (KeyboardFlags::RELEASE | KeyboardFlags::EXTENDED)
+        ));
+    }
+
+    #[test]
+    fn truncated_or_unknown_frames_are_handled() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        assert!(binary_to_input(&[C2S_MOUSEMOVE, 1], &tx).is_err());
+        binary_to_input(&[0x7F, 1, 2, 3], &tx).unwrap();
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn diff_merges_tight_dirty_bounds_of_adjacent_tiles() {
         let width = 130;
         let height = 65;
         let previous = vec![0; (width * height) as usize];
@@ -580,7 +997,7 @@ mod tests {
         current[64] = 1;
         current[(64 * width + 128) as usize] = 1;
         let opts = EncodingOpts {
-            codec: "png".to_string(),
+            codec: Codec::Png,
             quality: 70,
         };
 
@@ -593,14 +1010,197 @@ mod tests {
             &opts,
         );
 
-        let positions: Vec<_> = blocks.iter().map(|block| (block.x, block.y)).collect();
-        assert_eq!(positions, [(0, 0), (64, 0), (128, 64)]);
+        let positions: Vec<_> = blocks
+            .iter()
+            .map(|block| (block.x, block.y, block.w, block.h))
+            .collect();
+        assert_eq!(positions, [(0, 0, 65, 1), (128, 64, 1, 1)]);
+    }
+
+    #[test]
+    fn diff_encodes_only_changed_pixels_within_a_tile() {
+        let width = 130;
+        let height = 65;
+        let previous = vec![0; (width * height) as usize];
+        let mut current = previous.clone();
+        current[(30 * width + 40) as usize] = 1;
+        current[(31 * width + 41) as usize] = 1;
+        let opts = EncodingOpts {
+            codec: Codec::Png,
+            quality: 70,
+        };
+
+        let blocks = diff_to_blocks(
+            &current,
+            width,
+            height,
+            false,
+            Some(&(width, height, previous)),
+            &opts,
+        );
+
         assert_eq!(
             blocks
                 .iter()
-                .map(|block| (block.w, block.h))
+                .map(|block| (block.x, block.y, block.w, block.h))
                 .collect::<Vec<_>>(),
-            [(64, 64), (64, 64), (2, 1)]
+            [(40, 30, 2, 2)]
+        );
+    }
+
+    #[test]
+    fn merged_rectangles_are_capped_in_size() {
+        let width = 64 * 10;
+        let height = 64;
+        let previous = vec![0; (width * height) as usize];
+        let current = vec![1; (width * height) as usize];
+        let opts = EncodingOpts {
+            codec: Codec::Png,
+            quality: 70,
+        };
+
+        let blocks = diff_to_blocks(
+            &current,
+            width,
+            height,
+            false,
+            Some(&(width, height, previous)),
+            &opts,
+        );
+
+        assert_eq!(
+            blocks
+                .iter()
+                .map(|block| (block.x, block.y, block.w, block.h))
+                .collect::<Vec<_>>(),
+            [(0, 0, 512, 64), (512, 0, 128, 64)]
+        );
+    }
+
+    #[tokio::test]
+    async fn forward_frames_coalesces_burst_updates_into_one_frame() {
+        use std::num::NonZeroU16;
+        use tokio::time::timeout;
+
+        let opts = EncodingOpts {
+            codec: Codec::Webp,
+            quality: 70,
+        };
+        let (state, mut rx_block, _rx_status) = SessionState::new(opts.clone());
+        let (tx, rx) = mpsc::channel::<RdpOutputEvent>(16);
+        let forward = tokio::spawn(forward_frames(
+            rx,
+            state.block_tx.clone(),
+            state.status_tx.clone(),
+            opts.clone(),
+        ));
+        let width = NonZeroU16::new(4).unwrap();
+        let height = NonZeroU16::new(4).unwrap();
+
+        tx.send(RdpOutputEvent::Image {
+            buffer: vec![0; 16],
+            width,
+            height,
+        })
+        .await
+        .unwrap();
+        let first = timeout(Duration::from_secs(2), rx_block.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((first.width, first.height), (4, 4));
+
+        for pixel in [1u32, 2, 3] {
+            tx.send(RdpOutputEvent::Image {
+                buffer: vec![pixel; 16],
+                width,
+                height,
+            })
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(3)).await;
+        }
+
+        let merged = timeout(Duration::from_secs(2), rx_block.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut rgba = Vec::new();
+        for _ in 0..16 {
+            rgba.extend_from_slice(&[0, 0, 3, 255]);
+        }
+        let expected = best_encode(&rgba, 4, 4, &opts).unwrap();
+        assert_eq!(merged.blocks.len(), 1);
+        assert_eq!(merged.blocks[0].data, expected.data);
+        assert!(timeout(Duration::from_millis(60), rx_block.recv())
+            .await
+            .is_err());
+
+        drop(tx);
+        let _ = timeout(Duration::from_secs(2), forward).await;
+    }
+
+    #[test]
+    fn parallel_encoding_preserves_block_order_and_content() {
+        let w = 512u32;
+        let h = 512u32;
+        let mut cur = vec![0u32; (w * h) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                cur[(y * w + x) as usize] = if y < 256 { 1 } else { 2 };
+            }
+        }
+        let opts = EncodingOpts {
+            codec: Codec::Png,
+            quality: 70,
+        };
+        let rgba1 = rect_rgba(&cur, w, 0, 0, 512, 256);
+        let rgba2 = rect_rgba(&cur, w, 0, 256, 512, 256);
+        let blocks = encode_rects_parallel(
+            vec![
+                (0, 0, 512, 256, rgba1.clone()),
+                (0, 256, 512, 256, rgba2.clone()),
+            ],
+            &opts,
+        );
+
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(
+            (blocks[0].x, blocks[0].y, blocks[0].w, blocks[0].h),
+            (0, 0, 512, 256)
+        );
+        assert_eq!(
+            (blocks[1].x, blocks[1].y, blocks[1].w, blocks[1].h),
+            (0, 256, 512, 256)
+        );
+        assert_eq!(
+            blocks[0].data,
+            best_encode(&rgba1, 512, 256, &opts).unwrap().data
+        );
+        assert_eq!(
+            blocks[1].data,
+            best_encode(&rgba2, 512, 256, &opts).unwrap().data
+        );
+    }
+
+    #[test]
+    fn full_frame_is_encoded_as_single_block() {
+        let width = 130;
+        let height = 65;
+        let current = vec![0; (width * height) as usize];
+        let opts = EncodingOpts {
+            codec: Codec::Png,
+            quality: 70,
+        };
+
+        let blocks = diff_to_blocks(&current, width, height, true, None, &opts);
+
+        assert_eq!(
+            blocks
+                .iter()
+                .map(|block| (block.x, block.y, block.w, block.h, block.codec))
+                .collect::<Vec<_>>(),
+            [(0, 0, 130, 65, BLOCK_CODEC_PNG)]
         );
     }
 }

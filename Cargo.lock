@@ -2478,7 +2478,7 @@ dependencies = [
 
 [[package]]
 name = "rdp-web-gateway"
-version = "0.1.0"
+version = "1.0.2"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -2496,7 +2496,6 @@ dependencies = [
  "smallvec",
  "tokio",
  "tokio-tungstenite",
- "tower",
  "tower-http",
  "webp",
 ]

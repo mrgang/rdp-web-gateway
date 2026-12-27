@@ -1,5 +1,6 @@
 /target/
+/dist/
 /.cargo/
 *.pdb
 .DS_Store
-/scripts/
+/.workbuddy-ai

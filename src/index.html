@@ -331,7 +331,7 @@
     cursor: crosshair;
   }
 
-  canvas:focus {
+  #screen:focus-within canvas {
     outline: 2px solid var(--accent);
     outline-offset: 4px;
   }
@@ -490,7 +490,8 @@
 </div>
 
 <div id="screen" style="display:none;">
-  <canvas id="canvas" tabindex="0" width="800" height="600"></canvas>
+  <canvas id="canvas" width="800" height="600"></canvas>
+  <textarea id="imeInput" aria-hidden="true" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" style="position:fixed; left:-9999px; top:0; width:1px; height:1px; opacity:0; pointer-events:none;"></textarea>
 </div>
 <div id="log"></div>
 
@@ -620,20 +621,76 @@
     return out;
   }
 
-  function encryptCredentials(creds) {
+  const C2S_AUTH = 0x01, C2S_MOUSEMOVE = 0x02, C2S_MOUSEDOWN = 0x03, C2S_MOUSEUP = 0x04,
+        C2S_WHEEL = 0x05, C2S_KEYDOWN = 0x06, C2S_KEYUP = 0x07, C2S_SPECIAL = 0x08,
+        C2S_PING = 0x09, C2S_TEXT = 0x0A;
+  const S2C_FRAME = 0x01, S2C_STATUS = 0x02, S2C_DESKTOP_SIZE = 0x03, S2C_PONG = 0x04;
+  const SPECIAL_CTRL_ALT_DEL = 1;
+  const CODEC_WIRE = { 'webp-lossless': 1, 'webp': 2, 'jpeg': 3, 'png': 4 };
+  const AUTH_VERSION = 1;
+  const AUTH_FLAG_COMPRESSED = 0x01;
+  const AUTH_FLAG_CAN_INFLATE = 0x02;
+  const hasCompression = typeof CompressionStream !== 'undefined';
+  const hasDecompression = typeof DecompressionStream !== 'undefined';
+  const textEncoder = new TextEncoder();
+  const textDecoder = new TextDecoder();
+
+  async function deflateRaw(bytes) {
+    if (!hasCompression) return null;
+    const stream = new Blob([bytes]).stream().pipeThrough(new CompressionStream('deflate-raw'));
+    return new Uint8Array(await new Response(stream).arrayBuffer());
+  }
+
+  async function inflateRaw(bytes) {
+    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+    return new Uint8Array(await new Response(stream).arrayBuffer());
+  }
+
+  async function buildAuthFrame(creds) {
+    const host = textEncoder.encode(creds.host);
+    const user = textEncoder.encode(creds.user);
+    const pass = textEncoder.encode(creds.pass);
+    const plain = new Uint8Array(1 + 2 + 2 + 1 + 1 + 2 + host.length + 2 + 2 + user.length + 2 + pass.length);
+    const dv = new DataView(plain.buffer);
+    let off = 0;
+    plain[off++] = AUTH_VERSION;
+    dv.setUint16(off, creds.width, true); off += 2;
+    dv.setUint16(off, creds.height, true); off += 2;
+    plain[off++] = CODEC_WIRE[creds.codec] || 0;
+    plain[off++] = creds.quality & 0xff;
+    dv.setUint16(off, host.length, true); off += 2;
+    plain.set(host, off); off += host.length;
+    dv.setUint16(off, creds.port, true); off += 2;
+    dv.setUint16(off, user.length, true); off += 2;
+    plain.set(user, off); off += user.length;
+    dv.setUint16(off, pass.length, true); off += 2;
+    plain.set(pass, off); off += pass.length;
+
+    let flags = hasDecompression ? AUTH_FLAG_CAN_INFLATE : 0;
+    let payload = plain;
+    if (hasCompression && plain.length >= 64) {
+      const compressed = await deflateRaw(plain);
+      if (compressed && compressed.length + 8 < plain.length) {
+        payload = compressed;
+        flags |= AUTH_FLAG_COMPRESSED;
+      }
+    }
+
     const keyBytes = Uint8Array.from(atob(AES_KEY_B64), c => c.charCodeAt(0));
     const nonce = new Uint8Array(12);
     if (globalThis.crypto && crypto.getRandomValues) crypto.getRandomValues(nonce);
     else for (let i = 0; i < 12; i++) nonce[i] = Math.floor(Math.random() * 256);
-    const data = new TextEncoder().encode(JSON.stringify(creds));
-    const out = aesGcmEncrypt(keyBytes, nonce, data);
-    let bin = '';
-    for (let i = 0; i < out.length; i++) bin += String.fromCharCode(out[i]);
-    return btoa(bin);
+    const encrypted = aesGcmEncrypt(keyBytes, nonce, payload);
+    const out = new Uint8Array(2 + encrypted.length);
+    out[0] = C2S_AUTH;
+    out[1] = flags;
+    out.set(encrypted, 2);
+    return out;
   }
 
   (function(){
     const canvas = document.getElementById('canvas');
+    const imeInput = document.getElementById('imeInput');
     const ctx = canvas.getContext('2d');
     const statusSpan = document.getElementById('status');
     const logDiv = document.getElementById('log');
@@ -653,7 +710,7 @@
     let mouseMoveScheduled = false;
     let desktopWidth = 0;
     let desktopHeight = 0;
-    let pendingBitmap = null;
+    let wheelAccum = 0;
     let pingInterval = null;
     let pendingRenderFrame = null;
     let frameRenderActive = false;
@@ -715,6 +772,9 @@
       if (isError) entry.style.color = '#ff9e7a';
       else entry.style.color = '#b3ffcf';
       logDiv.appendChild(entry);
+      while (logDiv.childElementCount > 200) {
+        logDiv.removeChild(logDiv.firstElementChild);
+      }
       entry.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       if (logDiv.style.display === 'block') {
         logDiv.scrollTop = logDiv.scrollHeight;
@@ -738,13 +798,17 @@
         btnCad.style.display = 'inline-flex';
         btnLog.style.display = 'inline-flex';
         btnDisconnect.style.display = 'inline-flex';
-        setTimeout(() => canvas.focus(), 200);
+        setTimeout(() => {
+          imeInput.focus();
+          fitCanvasToViewport();
+        }, 200);
       } else {
         configFormDiv.style.display = 'block';
         screenDiv.style.display = 'none';
         btnCad.style.display = 'none';
         btnLog.style.display = 'none';
         btnDisconnect.style.display = 'none';
+        if (imeInput) imeInput.blur();
         if (canvas) {
           ctx.clearRect(0, 0, canvas.width, canvas.height);
         }
@@ -768,18 +832,18 @@
       connected = false;
       desktopWidth = 0;
       desktopHeight = 0;
-      pendingBitmap = null;
+      wheelAccum = 0;
+      statusChain = Promise.resolve();
     }
 
-    function sendInput(data) {
+    function sendBinary(bytes) {
       if (!ws || ws.readyState !== WebSocket.OPEN) {
         if (connected) addLog('⚠️ 连接已丢失，无法发送输入', true);
         return false;
       }
       try {
-        const s = JSON.stringify(data);
-        netBytesTx += s.length;
-        ws.send(s);
+        netBytesTx += bytes.byteLength;
+        ws.send(bytes);
         return true;
       } catch(e) {
         addLog(`发送失败: ${e.message}`, true);
@@ -787,18 +851,65 @@
       }
     }
 
+    function sendMouseMove(x, y) {
+      const bytes = new Uint8Array(5);
+      const dv = new DataView(bytes.buffer);
+      bytes[0] = C2S_MOUSEMOVE;
+      dv.setUint16(1, x, true);
+      dv.setUint16(3, y, true);
+      sendBinary(bytes);
+    }
+
+    function sendMouseButton(down, button, x, y) {
+      const bytes = new Uint8Array(6);
+      const dv = new DataView(bytes.buffer);
+      bytes[0] = down ? C2S_MOUSEDOWN : C2S_MOUSEUP;
+      bytes[1] = button & 0xff;
+      dv.setUint16(2, x, true);
+      dv.setUint16(4, y, true);
+      sendBinary(bytes);
+    }
+
+    function sendWheel(delta, x, y) {
+      const bytes = new Uint8Array(7);
+      const dv = new DataView(bytes.buffer);
+      bytes[0] = C2S_WHEEL;
+      dv.setInt16(1, delta, true);
+      dv.setUint16(3, x, true);
+      dv.setUint16(5, y, true);
+      sendBinary(bytes);
+    }
+
+    // 按键帧: [tag][unicode u16][code_len u8][code][key_len u8][key]
+    function buildKeyFrame(type, code, key, mods) {
+      const codeBytes = textEncoder.encode(code || '');
+      const keyBytes = textEncoder.encode(key || '');
+      const codeLen = Math.min(codeBytes.length, 255);
+      const keyLen = Math.min(keyBytes.length, 255);
+      const bytes = new Uint8Array(1 + 2 + 1 + codeLen + 1 + keyLen);
+      const dv = new DataView(bytes.buffer);
+      bytes[0] = type;
+      const isShortcut = !mods.altGraph && (mods.ctrlKey || mods.altKey || mods.metaKey);
+      let unicode = 0;
+      if (!isShortcut && key && key.length === 1) {
+        const cp = key.codePointAt(0);
+        if (cp >= 0x20 && cp !== 0x7f && cp <= 0xffff) unicode = cp;
+      }
+      dv.setUint16(1, unicode, true);
+      bytes[3] = codeLen;
+      bytes.set(codeBytes.subarray(0, codeLen), 4);
+      bytes[4 + codeLen] = keyLen;
+      bytes.set(keyBytes.subarray(0, keyLen), 5 + codeLen);
+      return bytes;
+    }
+
     function releasePressedInputs() {
       for (const [pointerId, button] of pressedPointers) {
-        sendInput({
-          type: 'mouseup',
-          button,
-          x: lastMousePosition.x,
-          y: lastMousePosition.y
-        });
+        sendMouseButton(false, button, lastMousePosition.x, lastMousePosition.y);
         pressedPointers.delete(pointerId);
       }
       for (const keyEvent of pressedKeys.values()) {
-        sendInput({ ...keyEvent, type: 'keyup' });
+        sendBinary(buildKeyFrame(C2S_KEYUP, keyEvent.code, keyEvent.key, keyEvent));
       }
       pressedKeys.clear();
     }
@@ -811,10 +922,10 @@
     function fitCanvasToViewport() {
       if (!canvas.width || !canvas.height) return;
 
-      const padH = 40;
-      const padW = 40;
-      const availW = window.innerWidth - padW;
-      const availH = window.innerHeight - padH;
+      const pad = 40;
+      const availW = (screenDiv.clientWidth || window.innerWidth) - pad;
+      const availH = (screenDiv.clientHeight || window.innerHeight) - pad;
+      if (availW <= 0 || availH <= 0) return;
       const ratio = Math.min(availW / canvas.width, availH / canvas.height, 1.0);
       canvas.style.width = Math.floor(canvas.width * ratio) + 'px';
       canvas.style.height = Math.floor(canvas.height * ratio) + 'px';
@@ -854,19 +965,18 @@
 
 
 
-    const MSG_FRAME = 0x454D5246;
     const CODEC_WEBP = 1, CODEC_PNG = 2, CODEC_JPEG = 3;
-    const FRAME_HEADER_BYTES = 16;
-    const BLOCK_HEADER_BYTES = 24;
+    const FRAME_HEADER_BYTES = 7;
+    const BLOCK_HEADER_BYTES = 13;
 
     function parseRustFrame(buffer) {
       const view = new DataView(buffer);
       if (view.byteLength < FRAME_HEADER_BYTES) throw new Error('frame header is truncated');
-      if (view.getUint32(0, true) !== MSG_FRAME) throw new Error('frame magic mismatch');
+      if (view.getUint8(0) !== S2C_FRAME) throw new Error('frame magic mismatch');
 
-      const width = view.getUint32(4, true);
-      const height = view.getUint32(8, true);
-      const count = view.getUint32(12, true);
+      const width = view.getUint16(1, true);
+      const height = view.getUint16(3, true);
+      const count = view.getUint16(5, true);
       if (!width || !height || !count) throw new Error('frame dimensions or block count is invalid');
       if (count > Math.floor((view.byteLength - FRAME_HEADER_BYTES) / BLOCK_HEADER_BYTES)) {
         throw new Error('frame block count exceeds payload size');
@@ -876,12 +986,12 @@
       let offset = FRAME_HEADER_BYTES;
       for (let i = 0; i < count; i++) {
         if (offset + BLOCK_HEADER_BYTES > view.byteLength) throw new Error('block header is truncated');
-        const x = view.getUint32(offset, true);
-        const y = view.getUint32(offset + 4, true);
-        const blockWidth = view.getUint32(offset + 8, true);
-        const blockHeight = view.getUint32(offset + 12, true);
-        const codec = view.getUint32(offset + 16, true);
-        const length = view.getUint32(offset + 20, true);
+        const x = view.getUint16(offset, true);
+        const y = view.getUint16(offset + 2, true);
+        const blockWidth = view.getUint16(offset + 4, true);
+        const blockHeight = view.getUint16(offset + 6, true);
+        const codec = view.getUint8(offset + 8);
+        const length = view.getUint32(offset + 9, true);
         offset += BLOCK_HEADER_BYTES;
 
         if (!blockWidth || !blockHeight || x + blockWidth > width || y + blockHeight > height) {
@@ -953,8 +1063,7 @@
 
       netBytesRx += buffer.byteLength;
       netFrameCount++;
-      let frame;
-      try {
+      let frame;      try {
         frame = parseRustFrame(buffer);
       } catch (error) {
         console.error('[frame] parse failed:', error);
@@ -1009,6 +1118,81 @@
       if (pendingRenderFrame) {
         frameRenderActive = true;
         void drainRenderFrames();
+      }
+    }
+
+    let statusChain = Promise.resolve();
+
+    const STATUS_TEXT = {
+      0x01: '桌面已就绪',
+      0x10: 'RDP 连接失败',
+      0x11: 'RDP 会话已断开',
+      0x12: 'RDP 会话异常中断',
+      0x13: 'RDP 会话初始化失败',
+      0x14: '认证失败',
+      0x15: '认证失败',
+      0x16: 'RDP 启动失败'
+    };
+
+    async function handleStatus(code, flags, detailBytes) {
+      let detail = '';
+      if (detailBytes.length) {
+        const bytes = (flags & 1) ? await inflateRaw(detailBytes) : detailBytes;
+        detail = textDecoder.decode(bytes);
+      }
+      const base = STATUS_TEXT[code] || `未知状态(${code})`;
+      const text = detail ? `${base}: ${detail}` : base;
+      if (code >= 0x10) {
+        addLog(`❌ ${text}`, true);
+        updateStatus(`错误: ${text}`, 'error');
+        setTimeout(() => disconnect(), 800);
+        return;
+      }
+      addLog(`📡 ${text}`);
+      if (code === 0x01) {
+        if (!connected) {
+          connected = true;
+          setUIMode(true);
+        }
+        updateStatus('已连接 · 会话活跃', 'success');
+        addLog('✅ 远程桌面已就绪，可以操作鼠标键盘');
+        return;
+      }
+      updateStatus(text, 'info');
+    }
+
+    function handleServerMessage(buffer) {
+      const view = new DataView(buffer);
+      if (view.byteLength < 1) return;
+      const tag = view.getUint8(0);
+      if (tag === S2C_FRAME) {
+        handleRustFrame(buffer);
+        return;
+      }
+      netBytesRx += buffer.byteLength;
+      if (tag === S2C_DESKTOP_SIZE) {
+        if (view.byteLength < 5) return;
+        setDesktopSize(view.getUint16(1, true), view.getUint16(3, true));
+        addLog(`🖥️ 远程桌面分辨率: ${desktopWidth} x ${desktopHeight} (自适应容器)`);
+        return;
+      }
+      if (tag === S2C_PONG) {
+        if (view.byteLength >= 5) {
+          const t = view.getUint32(1, true);
+          netRtt = ((Date.now() >>> 0) - t) >>> 0;
+        }
+        return;
+      }
+      if (tag === S2C_STATUS) {
+        if (view.byteLength < 7) return;
+        const code = view.getUint8(1);
+        const flags = view.getUint8(2);
+        const len = view.getUint32(3, true);
+        if (7 + len > view.byteLength) return;
+        const detailBytes = new Uint8Array(buffer, 7, len);
+        statusChain = statusChain
+          .then(() => handleStatus(code, flags, detailBytes))
+          .catch(error => console.error('[status]', error));
       }
     }
 
@@ -1067,7 +1251,7 @@
       const [resW, resH] = resStr.split('x').map(Number);
 
 
-      const wsUrl = `${proto}//${location.host}${pathPrefix}/ws?w=${resW}&h=${resH}&codec=${encodeURIComponent(codecVal)}&quality=${qualityVal}`;
+      const wsUrl = `${proto}//${location.host}${pathPrefix}/ws`;
 
       addLog(`🎛️ 编码: ${codecVal} quality=${qualityVal}`);
       addLog(`🔐 凭据已加密，将通过首帧发送`);
@@ -1075,10 +1259,14 @@
       ws.binaryType = 'arraybuffer';
 
       ws.onopen = async function() {
-
         try {
-          const payload = await encryptCredentials({host: host, port: Number(port), user: user, pass: pass});
-          ws.send(JSON.stringify({type: 'auth', payload: payload}));
+          const frame = await buildAuthFrame({
+            host, port: Number(port), user, pass,
+            width: resW, height: resH,
+            codec: codecVal, quality: Number(qualityVal)
+          });
+          ws.send(frame);
+          netBytesTx += frame.byteLength;
         } catch(e) {
           addLog(`❌ 凭据加密失败: ${e.message || e}`, true);
           ws.close();
@@ -1090,54 +1278,22 @@
         if (pingInterval) clearInterval(pingInterval);
         pingInterval = setInterval(() => {
           if (ws && ws.readyState === WebSocket.OPEN) {
-            const s = JSON.stringify({type: 'ping', t: Date.now()});
-            netBytesTx += s.length;
-            ws.send(s);
-            }
-          }, 3000);
-        };
-      
+            const bytes = new Uint8Array(5);
+            bytes[0] = C2S_PING;
+            new DataView(bytes.buffer).setUint32(1, Date.now() >>> 0, true);
+            netBytesTx += bytes.byteLength;
+            ws.send(bytes);
+          }
+        }, 3000);
+      };
+
         ws.onmessage = function(event) {
-          if (typeof event.data === 'string') {
-            netBytesRx += event.data.length;
-            try {
-              const msg = JSON.parse(event.data);
-              if (msg.type === 'pong') {
-                if (msg.t) netRtt = Date.now() - msg.t;
-              }
-              else if (msg.type === 'status') {
-                updateStatus(msg.msg, msg.msg.includes('错误') ? 'error' : (msg.msg.includes('已连接') || msg.msg.includes('就绪') ? 'success' : 'info'));
-                addLog(`📡 ${msg.msg}`);
-                if (msg.msg === 'RDP 已连接' || msg.msg === '桌面已就绪' || (msg.msg && msg.msg.includes('桌面'))) {
-                  if (!connected) {
-                    connected = true;
-                    setUIMode(true);
-                    updateStatus('已连接 · 会话活跃', 'success');
-                    addLog('✅ 远程桌面已就绪，可以操作鼠标键盘');
-                  }
-                } else if (msg.msg && msg.msg.includes('错误')) {
-                  addLog(`服务端错误: ${msg.msg}`, true);
-                  disconnect();
-                }
-              } 
-              else if (msg.type === 'error') {
-                addLog(`❌ 服务器错误: ${msg.msg}`, true);
-                updateStatus(`错误: ${msg.msg}`, 'error');
-                setTimeout(() => disconnect(), 800);
-              }
-              else if (msg.type === 'bitmap') {
-                pendingBitmap = { x: msg.x, y: msg.y, w: msg.w, h: msg.h };
-              }
-              else if (msg.type === 'desktop_size') {
-                setDesktopSize(msg.w, msg.h);
-                addLog(`🖥️ 远程桌面分辨率: ${desktopWidth} x ${desktopHeight} (自适应容器)`);
-              }
-            } catch(e) {
-              addLog(`解析消息异常: ${e.message}`, true);
-            }
-          } 
-          else if (event.data instanceof Blob || event.data instanceof ArrayBuffer || ArrayBuffer.isView(event.data)) {
-            handleRustFrame(event.data);
+          if (event.data instanceof Blob) {
+            event.data.arrayBuffer().then(handleServerMessage).catch(error => console.error('[ws] read failed:', error));
+          } else if (event.data instanceof ArrayBuffer) {
+            handleServerMessage(event.data);
+          } else if (ArrayBuffer.isView(event.data)) {
+            handleServerMessage(event.data.buffer.slice(event.data.byteOffset, event.data.byteOffset + event.data.byteLength));
           }
         };
 
@@ -1154,9 +1310,9 @@
           if (pingInterval) { clearInterval(pingInterval); pingInterval = null; }
           resetNetStats();
           setUIMode(false);
-          pendingBitmap = null;
           desktopWidth = 0;
           desktopHeight = 0;
+          wheelAccum = 0;
         };
         
         ws.onerror = function() {
@@ -1180,7 +1336,7 @@
       setUIMode(false);
       updateStatus('未连接', 'info');
       addLog('已主动断开远程会话');
-      pendingBitmap = null;
+      wheelAccum = 0;
     }
     
     function sendCtrlAltDel() {
@@ -1188,7 +1344,7 @@
         addLog('未连接，无法发送 Ctrl+Alt+Del', true);
         return;
       }
-      sendInput({type:'special', cmd:'ctrraltdel'});
+      sendBinary(new Uint8Array([C2S_SPECIAL, SPECIAL_CTRL_ALT_DEL]));
       addLog('⌨️ 已发送 Ctrl+Alt+Del 指令');
     }
     
@@ -1201,6 +1357,7 @@
         logDiv.style.display = 'none';
         btnLog.innerHTML = '📋 日志';
       }
+      fitCanvasToViewport();
     }
     
     function updateClearButtonVisibility(inputElement, clearBtn) {
@@ -1239,10 +1396,39 @@
       });
     }
     
+    function sendUnicodeText(text) {
+      if (!connected || !text) return;
+      const bytes = textEncoder.encode(text);
+      const len = Math.min(bytes.length, 0xffff);
+      const frame = new Uint8Array(3 + len);
+      frame[0] = C2S_TEXT;
+      new DataView(frame.buffer).setUint16(1, len, true);
+      frame.set(bytes.subarray(0, len), 3);
+      sendBinary(frame);
+    }
+
     function attachCanvasEvents() {
       if (!canvas) return;
-      canvas.addEventListener('keydown', (e) => {
+      let composing = false;
+      imeInput.addEventListener('compositionstart', () => {
+        composing = true;
+      });
+      imeInput.addEventListener('compositionend', (e) => {
+        composing = false;
+        const text = e.data || imeInput.value;
+        imeInput.value = '';
+        sendUnicodeText(text);
+      });
+      imeInput.addEventListener('input', () => {
+        if (composing) return;
+        const text = imeInput.value;
+        if (!text) return;
+        imeInput.value = '';
+        sendUnicodeText(text);
+      });
+      imeInput.addEventListener('keydown', (e) => {
         if (!connected) return;
+        if (composing || e.isComposing || e.key === 'Process') return;
         e.preventDefault();
         const keyEvent = {
           code: e.code,
@@ -1253,10 +1439,11 @@
           altGraph: e.getModifierState('AltGraph')
         };
         pressedKeys.set(e.code, keyEvent);
-        sendInput({type: 'keydown', ...keyEvent});
+        sendBinary(buildKeyFrame(C2S_KEYDOWN, keyEvent.code, keyEvent.key, keyEvent));
       });
-      canvas.addEventListener('keyup', (e) => {
+      imeInput.addEventListener('keyup', (e) => {
         if (!connected) return;
+        if (composing || e.isComposing) return;
         e.preventDefault();
         const keyEvent = pressedKeys.get(e.code) || {
           code: e.code,
@@ -1266,19 +1453,19 @@
           metaKey: e.metaKey,
           altGraph: e.getModifierState('AltGraph')
         };
-        sendInput({type: 'keyup', ...keyEvent});
+        sendBinary(buildKeyFrame(C2S_KEYUP, keyEvent.code, keyEvent.key, keyEvent));
         pressedKeys.delete(e.code);
       });
-      canvas.addEventListener('blur', releasePressedInputs);
+      imeInput.addEventListener('blur', releasePressedInputs);
       canvas.addEventListener('pointerdown', (e) => {
         if (!connected) return;
         e.preventDefault();
-        canvas.focus();
+        imeInput.focus();
         canvas.setPointerCapture(e.pointerId);
         const pos = getCanvasCoords(e);
         lastMousePosition = pos;
         pressedPointers.set(e.pointerId, e.button);
-        sendInput({type: 'mousedown', x: pos.x, y: pos.y, button: e.button});
+        sendMouseButton(true, e.button, pos.x, pos.y);
       });
       const releasePointer = (e) => {
         const button = pressedPointers.get(e.pointerId);
@@ -1287,7 +1474,7 @@
         e.preventDefault();
         const pos = getCanvasCoords(e);
         lastMousePosition = pos;
-        sendInput({type: 'mouseup', x: pos.x, y: pos.y, button});
+        sendMouseButton(false, button, pos.x, pos.y);
       };
       canvas.addEventListener('pointerup', releasePointer);
       canvas.addEventListener('pointercancel', releasePointer);
@@ -1302,7 +1489,7 @@
             mouseMoveScheduled = false;
             if (!connected || !pendingMousePosition) return;
             lastMousePosition = pendingMousePosition;
-            sendInput({type: 'mousemove', x: lastMousePosition.x, y: lastMousePosition.y});
+            sendMouseMove(lastMousePosition.x, lastMousePosition.y);
             pendingMousePosition = null;
           });
         }
@@ -1315,8 +1502,15 @@
         if (!connected) return;
         e.preventDefault();
         const pos = getCanvasCoords(e);
-
-        sendInput({type: 'wheel', wheel: Math.round(e.deltaY), x: pos.x, y: pos.y});
+        let delta = e.deltaY;
+        if (e.deltaMode === 1) delta *= 33;
+        else if (e.deltaMode === 2) delta *= 100;
+        wheelAccum += delta;
+        const notches = Math.trunc(wheelAccum / 100);
+        if (!notches) return;
+        wheelAccum -= notches * 100;
+        // RDP 滚轮单位为正表示向上（远离用户），与浏览器 deltaY 方向相反
+        sendWheel(-notches, pos.x, pos.y);
       }, { passive: false });
     }
     

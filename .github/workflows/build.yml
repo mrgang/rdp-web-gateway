@@ -23,7 +23,7 @@ jobs:
       - name: Run tests
         run: cargo test --locked
       - name: Run Clippy
-        run: cargo clippy --locked -- -D warnings
+        run: cargo clippy --all-targets --locked -- -D warnings
 
   package:
     needs: check
@@ -35,6 +35,20 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       - name: Build and package static musl binary
         run: ./scripts/package-linux-musl.sh
+      - name: Verify package contains only the executable
+        run: |
+          archive="dist/rdp-web-gateway-linux-musl-x86_64.tar.gz"
+          entries="$(tar -tzf "$archive")"
+          if [[ "$entries" != "rdp-web-gateway" ]]; then
+            echo "Unexpected archive entries: $entries" >&2
+            exit 1
+          fi
+          rm -rf package-check
+          mkdir package-check
+          tar -xzf "$archive" -C package-check
+          test -f package-check/rdp-web-gateway
+          test -x package-check/rdp-web-gateway
+          file package-check/rdp-web-gateway
       - uses: actions/upload-artifact@v4
         with:
           name: rdp-web-gateway-linux-musl-x86_64
@@ -65,9 +79,9 @@ jobs:
             exit 1
           fi
           if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" release-assets/* --clobber --repo "$GITHUB_REPOSITORY"
+            gh release upload "$RELEASE_TAG" release-assets/*.tar.gz --clobber --repo "$GITHUB_REPOSITORY"
           else
-            gh release create "$RELEASE_TAG" release-assets/* \
+            gh release create "$RELEASE_TAG" release-assets/*.tar.gz \
               --title "$RELEASE_TAG" \
               --generate-notes \
               --target "$GITHUB_SHA" \
