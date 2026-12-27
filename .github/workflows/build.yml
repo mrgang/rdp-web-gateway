@@ -33,6 +33,8 @@ jobs:
         include:
           - os: ubuntu-22.04
             platform: linux
+          - os: ubuntu-22.04
+            platform: linux-musl
           - os: macos-latest
             platform: macos
           - os: windows-latest
@@ -61,15 +63,32 @@ jobs:
                 | grep -oE "GLIBC_[0-9.]+" | sort -Vu | tail -n 1)
               echo "Maximum required glibc: ${max_glibc:-none}"
             '
+      - name: Install musl build tools
+        if: matrix.platform == 'linux-musl'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes musl-tools
+          rustup target add x86_64-unknown-linux-musl
+      - name: Build Linux binary with musl
+        if: matrix.platform == 'linux-musl'
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          CC: musl-gcc
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: cargo build --locked --release --target x86_64-unknown-linux-musl
       - name: Build release binary
-        if: matrix.platform != 'linux'
+        if: matrix.platform != 'linux' && matrix.platform != 'linux-musl'
         run: cargo build --locked --release
       - name: Package Unix binary only
         if: runner.os != 'Windows'
         shell: bash
         run: |
           mkdir -p package dist
-          cp "target/release/rdp-web-gateway" package/
+          binary_path="target/release/rdp-web-gateway"
+          if [[ "${{ matrix.platform }}" == "linux-musl" ]]; then
+            binary_path="target/x86_64-unknown-linux-musl/release/rdp-web-gateway"
+          fi
+          cp "$binary_path" package/
           tar -czf "dist/rdp-web-gateway-${{ matrix.platform }}.tar.gz" -C package rdp-web-gateway
           test "$(tar -tzf "dist/rdp-web-gateway-${{ matrix.platform }}.tar.gz")" = "rdp-web-gateway"
       - name: Package Windows binary only

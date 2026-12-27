@@ -209,7 +209,7 @@ cargo build --release
 
 ## GitHub Actions 打包
 
-每次推送提交或手动触发 Actions 时，工作流会运行格式检查、测试和 Clippy，并为 Linux、macOS、Windows 构建发布包。Linux x86_64 包在 `manylinux2014` 容器中构建，兼容 glibc 2.17（CentOS 7 及以上）；各平台压缩包内仅包含可执行二进制文件，可在 GitHub 仓库的 Actions 运行记录中下载构建产物。
+每次推送提交或手动触发 Actions 时，工作流会运行格式检查、测试和 Clippy，并为 Linux（glibc 和 musl）、macOS、Windows 构建发布包。Linux x86_64 glibc 包在 `manylinux2014` 容器中构建，兼容 glibc 2.17（CentOS 7 及以上）；另提供 `rdp-web-gateway-linux-musl.tar.gz` 静态链接包，适用于需要避免依赖系统 glibc 的 Linux 环境。各平台压缩包内仅包含可执行二进制文件，可在 GitHub 仓库的 Actions 运行记录中下载构建产物。
 
 若服务器本机访问 `/healthz` 正常、外部仍连接不上，通常需要检查服务器防火墙与云平台入站规则。
 
