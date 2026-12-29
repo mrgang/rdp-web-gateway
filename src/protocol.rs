@@ -1,4 +1,5 @@
 use std::io::{Read, Write};
+use std::sync::Arc;
 
 use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
@@ -18,11 +19,26 @@ pub(crate) const C2S_SPECIAL: u8 = 0x08;
 pub(crate) const C2S_PING: u8 = 0x09;
 pub(crate) const C2S_TEXT: u8 = 0x0A;
 
+/// SSH 客户端 -> 服务端消息类型（单字节标签）。
+pub(crate) const C2S_SSH_DATA: u8 = 0x20;
+pub(crate) const C2S_SSH_RESIZE: u8 = 0x21;
+
 /// 服务端 -> 客户端消息类型（单字节标签）。
 pub(crate) const S2C_FRAME: u8 = 0x01;
 pub(crate) const S2C_STATUS: u8 = 0x02;
 pub(crate) const S2C_DESKTOP_SIZE: u8 = 0x03;
 pub(crate) const S2C_PONG: u8 = 0x04;
+pub(crate) const S2C_CURSOR_POS: u8 = 0x05;
+pub(crate) const S2C_CURSOR: u8 = 0x06;
+
+/// 光标状态：隐藏、默认箭头、自定义位图。
+pub(crate) const CURSOR_MODE_HIDDEN: u8 = 0;
+pub(crate) const CURSOR_MODE_DEFAULT: u8 = 1;
+pub(crate) const CURSOR_MODE_BITMAP: u8 = 2;
+
+/// SSH 服务端 -> 客户端消息类型（单字节标签）。
+pub(crate) const S2C_SSH_OUTPUT: u8 = 0x20;
+pub(crate) const S2C_SSH_EXIT: u8 = 0x21;
 
 /// 认证帧标志位。
 pub(crate) const AUTH_FLAG_COMPRESSED: u8 = 0x01;
@@ -40,6 +56,7 @@ pub(crate) const BLOCK_CODEC_JPEG: u8 = 3;
 
 /// 状态码：0x10 及以上视为错误，客户端收到后会断开。
 pub(crate) const STATUS_DESKTOP_READY: u8 = 0x01;
+pub(crate) const STATUS_SSH_READY: u8 = 0x02;
 pub(crate) const STATUS_RDP_CONNECT_FAILED: u8 = 0x10;
 pub(crate) const STATUS_RDP_TERMINATED: u8 = 0x11;
 pub(crate) const STATUS_RDP_PANIC: u8 = 0x12;
@@ -47,9 +64,20 @@ pub(crate) const STATUS_RDP_INIT_FAILED: u8 = 0x13;
 pub(crate) const STATUS_AUTH_MISSING: u8 = 0x14;
 pub(crate) const STATUS_AUTH_DECRYPT_FAILED: u8 = 0x15;
 pub(crate) const STATUS_RDP_START_FAILED: u8 = 0x16;
+pub(crate) const STATUS_SSH_CONNECT_FAILED: u8 = 0x20;
+pub(crate) const STATUS_SSH_AUTH_FAILED: u8 = 0x21;
+pub(crate) const STATUS_SSH_HOST_KEY_FAILED: u8 = 0x22;
+pub(crate) const STATUS_SSH_TERMINATED: u8 = 0x23;
+pub(crate) const STATUS_SSH_START_FAILED: u8 = 0x24;
+pub(crate) const STATUS_BUSY: u8 = 0x30;
 
 /// 文本载荷达到该字节数才尝试压缩，避免小消息因压缩头反而变大。
 const COMPRESS_THRESHOLD: usize = 64;
+/// 认证帧解压后的明文大小上限（3 个 u16 长度字符串最大约 192KB，留出余量）。
+pub(crate) const AUTH_PLAINTEXT_LIMIT: usize = 256 * 1024;
+/// 状态详情文本解压上限（服务端详情很短，仅作防护）。
+#[cfg(test)]
+const STATUS_DETAIL_LIMIT: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Codec {
@@ -110,6 +138,16 @@ impl StatusEvent {
 pub(crate) enum ServerEvent {
     Status(StatusEvent),
     DesktopSize(u16, u16),
+    CursorPos(u16, u16),
+    CursorDefault,
+    CursorHidden,
+    CursorBitmap {
+        hotspot_x: u16,
+        hotspot_y: u16,
+        width: u16,
+        height: u16,
+        data: Arc<Vec<u8>>,
+    },
 }
 
 pub(crate) fn is_error_status(code: u8) -> bool {
@@ -149,7 +187,6 @@ impl<'a> ByteReader<'a> {
         Ok(i16::from_le_bytes([bytes[0], bytes[1]]))
     }
 
-    #[cfg(test)]
     pub(crate) fn u32(&mut self) -> Result<u32, String> {
         let bytes = self.bytes(4)?;
         Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
@@ -175,11 +212,16 @@ impl<'a> ByteReader<'a> {
     }
 }
 
-pub(crate) fn inflate_raw(data: &[u8]) -> Result<Vec<u8>, String> {
+/// raw deflate 解压，输出超过 `limit` 字节立即失败，防止压缩炸弹耗尽内存。
+pub(crate) fn inflate_raw(data: &[u8], limit: usize) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     DeflateDecoder::new(data)
+        .take(limit as u64 + 1)
         .read_to_end(&mut out)
         .map_err(|e| format!("解压失败: {e}"))?;
+    if out.len() > limit {
+        return Err(format!("解压数据超过上限 {limit} 字节"));
+    }
     Ok(out)
 }
 
@@ -203,7 +245,7 @@ pub(crate) fn decode_text(flags: u8, data: &[u8]) -> Result<Vec<u8>, String> {
     if flags & 1 == 0 {
         Ok(data.to_vec())
     } else {
-        inflate_raw(data)
+        inflate_raw(data, STATUS_DETAIL_LIMIT)
     }
 }
 
@@ -250,6 +292,91 @@ pub(crate) fn encode_desktop_size(width: u16, height: u16) -> [u8; 5] {
     out
 }
 
+/// CURSOR_POS: [tag][x u16][y u16]
+pub(crate) fn encode_cursor_pos(x: u16, y: u16) -> [u8; 5] {
+    let mut out = [0u8; 5];
+    out[0] = S2C_CURSOR_POS;
+    out[1..3].copy_from_slice(&x.to_le_bytes());
+    out[3..5].copy_from_slice(&y.to_le_bytes());
+    out
+}
+
+/// CURSOR: [tag][mode u8]（隐藏 / 默认箭头）
+pub(crate) fn encode_cursor_mode(mode: u8) -> [u8; 2] {
+    [S2C_CURSOR, mode]
+}
+
+/// CURSOR: [tag][mode=2][hotspot_x u16][hotspot_y u16][w u16][h u16][len u32][RGBA]
+pub(crate) fn encode_cursor_bitmap(
+    hotspot_x: u16,
+    hotspot_y: u16,
+    width: u16,
+    height: u16,
+    data: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(14 + data.len());
+    out.push(S2C_CURSOR);
+    out.push(CURSOR_MODE_BITMAP);
+    out.extend_from_slice(&hotspot_x.to_le_bytes());
+    out.extend_from_slice(&hotspot_y.to_le_bytes());
+    out.extend_from_slice(&width.to_le_bytes());
+    out.extend_from_slice(&height.to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(data);
+    out
+}
+
+/// SSH_OUTPUT: [tag][len u32][bytes]
+pub(crate) fn encode_ssh_output(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5 + data.len());
+    out.push(S2C_SSH_OUTPUT);
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(data);
+    out
+}
+
+/// SSH_EXIT: [tag][code u32][len u16][detail utf8]
+pub(crate) fn encode_ssh_exit(code: u32, detail: &str) -> Vec<u8> {
+    let detail = detail.as_bytes();
+    let len = detail.len().min(u16::MAX as usize);
+    let mut out = Vec::with_capacity(7 + len);
+    out.push(S2C_SSH_EXIT);
+    out.extend_from_slice(&code.to_le_bytes());
+    out.extend_from_slice(&(len as u16).to_le_bytes());
+    out.extend_from_slice(&detail[..len]);
+    out
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SshInput {
+    Data(Vec<u8>),
+    Resize { cols: u16, rows: u16 },
+}
+
+/// 解析 SSH 客户端输入消息（含首字节标签）。
+pub(crate) fn parse_ssh_input(data: &[u8]) -> Result<SshInput, String> {
+    let mut cur = ByteReader::new(data);
+    match cur.u8()? {
+        C2S_SSH_DATA => {
+            let len = cur.u32()? as usize;
+            let bytes = cur.bytes(len)?;
+            if !cur.is_empty() {
+                return Err("SSH 数据帧存在多余字节".to_string());
+            }
+            Ok(SshInput::Data(bytes.to_vec()))
+        }
+        C2S_SSH_RESIZE => {
+            let cols = cur.u16()?;
+            let rows = cur.u16()?;
+            if !cur.is_empty() {
+                return Err("SSH 窗口调整帧存在多余字节".to_string());
+            }
+            Ok(SshInput::Resize { cols, rows })
+        }
+        other => Err(format!("不是 SSH 输入消息: 0x{other:02x}")),
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct AuthParams {
     pub(crate) width: u16,
@@ -272,7 +399,7 @@ pub(crate) fn parse_auth_message(
     let flags = *body.first().ok_or_else(|| "认证帧缺少标志位".to_string())?;
     let plain = key.decrypt(&body[1..])?;
     let raw = if flags & AUTH_FLAG_COMPRESSED != 0 {
-        inflate_raw(&plain)?
+        inflate_raw(&plain, AUTH_PLAINTEXT_LIMIT)?
     } else {
         plain
     };
@@ -456,6 +583,49 @@ mod tests {
             encode_desktop_size(1920, 1080),
             [S2C_DESKTOP_SIZE, 0x80, 0x07, 0x38, 0x04]
         );
+        assert_eq!(
+            encode_cursor_pos(0x0102, 0x0304),
+            [S2C_CURSOR_POS, 2, 1, 4, 3]
+        );
+        assert_eq!(
+            encode_cursor_mode(CURSOR_MODE_HIDDEN),
+            [S2C_CURSOR, CURSOR_MODE_HIDDEN]
+        );
+        assert_eq!(
+            encode_cursor_mode(CURSOR_MODE_DEFAULT),
+            [S2C_CURSOR, CURSOR_MODE_DEFAULT]
+        );
+    }
+
+    #[test]
+    fn cursor_bitmap_message_matches_layout() {
+        let rgba = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        let msg = encode_cursor_bitmap(3, 4, 2, 1, &rgba);
+        assert_eq!(msg.len(), 14 + rgba.len());
+        assert_eq!(msg[0], S2C_CURSOR);
+        assert_eq!(msg[1], CURSOR_MODE_BITMAP);
+        assert_eq!(u16::from_le_bytes(msg[2..4].try_into().unwrap()), 3);
+        assert_eq!(u16::from_le_bytes(msg[4..6].try_into().unwrap()), 4);
+        assert_eq!(u16::from_le_bytes(msg[6..8].try_into().unwrap()), 2);
+        assert_eq!(u16::from_le_bytes(msg[8..10].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(msg[10..14].try_into().unwrap()), 8);
+        assert_eq!(&msg[14..], &rgba);
+    }
+
+    #[test]
+    fn inflate_raw_rejects_oversized_output() {
+        let big = vec![0u8; 4096];
+        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&big).unwrap();
+        let compressed = encoder.finish().unwrap();
+        assert_eq!(inflate_raw(&compressed, 4096).unwrap().len(), 4096);
+        let err = inflate_raw(&compressed, 1024).unwrap_err();
+        assert!(err.contains("上限"), "err = {err}");
+    }
+
+    #[test]
+    fn busy_status_is_error() {
+        assert!(is_error_status(STATUS_BUSY));
     }
 
     #[test]
@@ -482,6 +652,62 @@ mod tests {
             .step_by(2)
             .map(|i| u8::from_str_radix(&bytes[i..i + 2], 16).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn ssh_messages_round_trip() {
+        let output = encode_ssh_output(b"hello\r\n");
+        assert_eq!(output[0], S2C_SSH_OUTPUT);
+        assert_eq!(u32::from_le_bytes(output[1..5].try_into().unwrap()), 7);
+        assert_eq!(&output[5..], b"hello\r\n");
+
+        let exit = encode_ssh_exit(130, "远端退出");
+        assert_eq!(exit[0], S2C_SSH_EXIT);
+        assert_eq!(u32::from_le_bytes(exit[1..5].try_into().unwrap()), 130);
+        let len = u16::from_le_bytes(exit[5..7].try_into().unwrap()) as usize;
+        assert_eq!(&exit[7..7 + len], "远端退出".as_bytes());
+        assert_eq!(exit.len(), 7 + len);
+
+        let mut input = vec![C2S_SSH_DATA];
+        input.extend_from_slice(&3u32.to_le_bytes());
+        input.extend_from_slice(b"ls\n");
+        assert_eq!(
+            parse_ssh_input(&input).unwrap(),
+            SshInput::Data(b"ls\n".to_vec())
+        );
+
+        let resize = [C2S_SSH_RESIZE, 0x50, 0x00, 0x18, 0x00];
+        assert_eq!(
+            parse_ssh_input(&resize).unwrap(),
+            SshInput::Resize { cols: 80, rows: 24 }
+        );
+    }
+
+    #[test]
+    fn ssh_input_rejects_invalid_frames() {
+        assert!(parse_ssh_input(&[]).is_err());
+        assert!(parse_ssh_input(&[0x7f, 0, 0]).is_err());
+        assert!(parse_ssh_input(&[C2S_SSH_DATA, 5, 0, 0, 0, b'a']).is_err());
+        let mut trailing = vec![C2S_SSH_DATA];
+        trailing.extend_from_slice(&1u32.to_le_bytes());
+        trailing.extend_from_slice(b"ab");
+        assert!(parse_ssh_input(&trailing).is_err());
+        assert!(parse_ssh_input(&[C2S_SSH_RESIZE, 0x50, 0x00, 0x18, 0x00, 0x01]).is_err());
+        assert!(parse_ssh_input(&[C2S_SSH_RESIZE, 0x50, 0x00]).is_err());
+    }
+
+    #[test]
+    fn ssh_errors_use_error_range() {
+        for code in [
+            STATUS_SSH_CONNECT_FAILED,
+            STATUS_SSH_AUTH_FAILED,
+            STATUS_SSH_HOST_KEY_FAILED,
+            STATUS_SSH_TERMINATED,
+            STATUS_SSH_START_FAILED,
+        ] {
+            assert!(is_error_status(code));
+        }
+        assert!(!is_error_status(STATUS_SSH_READY));
     }
 
     #[test]

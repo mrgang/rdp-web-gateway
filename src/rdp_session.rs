@@ -7,6 +7,7 @@ use ironrdp_client::rdp::{RdpClient, RdpInputEvent, RdpOutputEvent};
 use ironrdp_pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags};
 use ironrdp_pdu::input::mouse::{MousePdu, PointerFlags};
 use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
+use rayon::prelude::*;
 use smallvec::SmallVec;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
@@ -344,10 +345,35 @@ async fn forward_frames(
                 )));
                 break;
             }
-            RdpOutputEvent::PointerPosition { .. }
-            | RdpOutputEvent::PointerDefault
-            | RdpOutputEvent::PointerHidden
-            | RdpOutputEvent::PointerBitmap(_) => {}
+            RdpOutputEvent::PointerPosition { x, y } => {
+                let _ = status_tx.send(ServerEvent::CursorPos(x, y));
+            }
+            RdpOutputEvent::PointerDefault => {
+                let _ = status_tx.send(ServerEvent::CursorDefault);
+            }
+            RdpOutputEvent::PointerHidden => {
+                let _ = status_tx.send(ServerEvent::CursorHidden);
+            }
+            RdpOutputEvent::PointerBitmap(pointer) => {
+                let (width, height) = (pointer.width, pointer.height);
+                let expected = usize::from(width) * usize::from(height) * 4;
+                if width > 0 && height > 0 && pointer.bitmap_data.len() == expected {
+                    let _ = status_tx.send(ServerEvent::CursorBitmap {
+                        hotspot_x: pointer.hotspot_x,
+                        hotspot_y: pointer.hotspot_y,
+                        width,
+                        height,
+                        data: std::sync::Arc::new(pointer.bitmap_data.clone()),
+                    });
+                } else {
+                    log::warn!(
+                        "忽略异常光标位图: {}x{} len={}",
+                        width,
+                        height,
+                        pointer.bitmap_data.len()
+                    );
+                }
+            }
         }
     }
 }
@@ -406,6 +432,37 @@ fn rect_rgba(cur: &[u32], stride: u32, x: u32, y: u32, w: u32, h: u32) -> Vec<u8
 /// (x, y, w, h, RGBA 像素)
 type RgbaRect = (u32, u32, u32, u32, Vec<u8>);
 
+/// 常驻编码线程池，避免每帧重复创建/销毁线程。
+fn encode_pool() -> &'static rayon::ThreadPool {
+    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .clamp(2, 6);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|index| format!("rdp-encode-{index}"))
+            .build()
+            .expect("init encode thread pool")
+    })
+}
+
+fn encode_rect(rect: RgbaRect, opts: &EncodingOpts) -> Option<EncodedBlock> {
+    let (x, y, w, h, rgba) = rect;
+    match best_encode(&rgba, w, h, opts) {
+        Ok(mut block) => {
+            block.x = x;
+            block.y = y;
+            Some(block)
+        }
+        Err(err) => {
+            log::warn!("图块编码失败 ({x},{y} {w}x{h}): {err}");
+            None
+        }
+    }
+}
+
 /// 面积较大且有多块时并行编码，避免视频/大面积刷新时单线程成为帧率瓶颈。
 /// 按原始下标回填，保证输出图块顺序稳定。
 fn encode_rects_parallel(rects: Vec<RgbaRect>, opts: &EncodingOpts) -> Vec<EncodedBlock> {
@@ -413,40 +470,21 @@ fn encode_rects_parallel(rects: Vec<RgbaRect>, opts: &EncodingOpts) -> Vec<Encod
         .iter()
         .map(|&(_, _, w, h, _)| u64::from(w) * u64::from(h))
         .sum();
-    let workers = if rects.len() >= 2 && pixels >= 200_000 {
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(2)
-            .clamp(2, 6)
-            .min(rects.len())
-    } else {
-        1
-    };
+    if rects.len() < 2 || pixels < 200_000 {
+        return rects
+            .into_iter()
+            .filter_map(|rect| encode_rect(rect, opts))
+            .collect();
+    }
     let indexed: Vec<(usize, RgbaRect)> = rects.into_iter().enumerate().collect();
-    let chunk_size = indexed.len().div_ceil(workers);
-    let slots = std::sync::Mutex::new(vec![None; indexed.len()]);
-    std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(workers);
-        for chunk in indexed.chunks(chunk_size) {
-            let slots = &slots;
-            handles.push(scope.spawn(move || {
-                for (idx, (x, y, w, h, rgba)) in chunk {
-                    match best_encode(rgba, *w, *h, opts) {
-                        Ok(mut block) => {
-                            block.x = *x;
-                            block.y = *y;
-                            slots.lock().unwrap()[*idx] = Some(block);
-                        }
-                        Err(err) => log::warn!("图块编码失败 ({x},{y} {w}x{h}): {err}"),
-                    }
-                }
-            }));
-        }
-        for handle in handles {
-            let _ = handle.join();
-        }
+    let mut encoded: Vec<(usize, EncodedBlock)> = encode_pool().install(|| {
+        indexed
+            .into_par_iter()
+            .filter_map(|(idx, rect)| encode_rect(rect, opts).map(|block| (idx, block)))
+            .collect()
     });
-    slots.into_inner().unwrap().into_iter().flatten().collect()
+    encoded.sort_unstable_by_key(|(idx, _)| *idx);
+    encoded.into_iter().map(|(_, block)| block).collect()
 }
 
 /// 整屏首帧编码为单张图：编码器调用次数与浏览器解码次数最少，且压缩率最高。
@@ -1202,5 +1240,49 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(0, 0, 130, 65, BLOCK_CODEC_PNG)]
         );
+    }
+
+    #[tokio::test]
+    async fn forward_frames_forwards_pointer_events() {
+        let opts = EncodingOpts {
+            codec: Codec::Webp,
+            quality: 70,
+        };
+        let (state, _rx_block, mut rx_status) = SessionState::new(opts.clone());
+        let (tx, rx) = mpsc::channel::<RdpOutputEvent>(16);
+        let forward = tokio::spawn(forward_frames(
+            rx,
+            state.block_tx.clone(),
+            state.status_tx.clone(),
+            opts,
+        ));
+
+        tx.send(RdpOutputEvent::PointerPosition { x: 12, y: 34 })
+            .await
+            .unwrap();
+        tx.send(RdpOutputEvent::PointerDefault).await.unwrap();
+        tx.send(RdpOutputEvent::PointerHidden).await.unwrap();
+
+        let mut position = None;
+        let mut saw_default = false;
+        let mut saw_hidden = false;
+        for _ in 0..3 {
+            let event = tokio::time::timeout(Duration::from_secs(2), rx_status.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            match event {
+                ServerEvent::CursorPos(x, y) => position = Some((x, y)),
+                ServerEvent::CursorDefault => saw_default = true,
+                ServerEvent::CursorHidden => saw_hidden = true,
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        assert_eq!(position, Some((12, 34)));
+        assert!(saw_default);
+        assert!(saw_hidden);
+
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(2), forward).await;
     }
 }

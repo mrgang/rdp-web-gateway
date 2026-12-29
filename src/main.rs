@@ -8,13 +8,14 @@ use axum::{
 };
 use image::ImageEncoder;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::{broadcast, mpsc};
-use tower_http::cors::CorsLayer;
 
 mod crypto;
 mod index_html;
 mod protocol;
 mod rdp_session;
+mod ssh_session;
 use protocol::{
     Codec, ServerEvent, BLOCK_CODEC_JPEG, BLOCK_CODEC_PNG, BLOCK_CODEC_WEBP, S2C_FRAME,
 };
@@ -22,6 +23,22 @@ use rdp_session::ConnectParams;
 
 const FRAME_HEADER_BYTES: usize = 7;
 const BLOCK_HEADER_BYTES: usize = 13;
+/// 等待认证帧的超时时间。
+const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
+/// WebSocket 入站消息/单帧上限（客户端最大帧是粘贴文本或 SSH 输入）。
+const MAX_WS_MESSAGE_SIZE: usize = 256 * 1024;
+/// RDP 桌面分辨率校验范围。
+const MIN_DESKTOP_WIDTH: u16 = 640;
+const MAX_DESKTOP_WIDTH: u16 = 7680;
+const MIN_DESKTOP_HEIGHT: u16 = 480;
+const MAX_DESKTOP_HEIGHT: u16 = 4320;
+const DEFAULT_DESKTOP_WIDTH: u16 = 1920;
+const DEFAULT_DESKTOP_HEIGHT: u16 = 1080;
+/// SSH 终端初始尺寸上限。
+const MAX_TERMINAL_COLS: u16 = 1000;
+const MAX_TERMINAL_ROWS: u16 = 500;
+/// 单次下发的 SSH 输出合批上限。
+const SSH_OUTPUT_BATCH_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Debug)]
 pub(crate) struct EncodedBlock {
@@ -129,6 +146,27 @@ pub(crate) fn best_encode(
 pub(crate) struct AppState {
     crypto_key: crypto::CryptoKey,
     default_encoding: EncodingOpts,
+    ssh_known_hosts: Arc<std::sync::Mutex<ssh_session::KnownHosts>>,
+    /// 并发会话许可，RDP 与 SSH 共用。
+    sessions: Arc<tokio::sync::Semaphore>,
+}
+
+/// 校验并归一化 RDP 桌面分辨率：全 0 回退默认 1920×1080，其余必须落在允许范围内。
+fn normalize_desktop_size(width: u16, height: u16) -> Result<(u16, u16), String> {
+    if width == 0 && height == 0 {
+        return Ok((DEFAULT_DESKTOP_WIDTH, DEFAULT_DESKTOP_HEIGHT));
+    }
+    if width == 0 || height == 0 {
+        return Err("桌面分辨率参数不完整".to_string());
+    }
+    if !(MIN_DESKTOP_WIDTH..=MAX_DESKTOP_WIDTH).contains(&width)
+        || !(MIN_DESKTOP_HEIGHT..=MAX_DESKTOP_HEIGHT).contains(&height)
+    {
+        return Err(format!(
+            "桌面分辨率超出允许范围（{MIN_DESKTOP_WIDTH}-{MAX_DESKTOP_WIDTH} x {MIN_DESKTOP_HEIGHT}-{MAX_DESKTOP_HEIGHT}）"
+        ));
+    }
+    Ok((width, height))
 }
 
 pub(crate) struct SessionState {
@@ -359,7 +397,9 @@ async fn ws_handler(
     if !today_ok(&date) {
         return deny().into_response();
     }
-    ws.on_upgrade(move |socket| handle_socket(socket, state))
+    ws.max_message_size(MAX_WS_MESSAGE_SIZE)
+        .max_frame_size(MAX_WS_MESSAGE_SIZE)
+        .on_upgrade(move |socket| handle_socket(socket, state))
         .into_response()
 }
 
@@ -394,6 +434,20 @@ async fn read_auth_frame(
     }
 }
 
+/// 等待认证帧并施加超时，避免客户端只建连不发帧长期占用连接。
+async fn read_auth_with_timeout(
+    socket: &mut axum::extract::ws::WebSocket,
+    state: &AppState,
+) -> Option<(protocol::AuthParams, bool)> {
+    match tokio::time::timeout(AUTH_TIMEOUT, read_auth_frame(socket, &state.crypto_key)).await {
+        Ok(result) => result,
+        Err(_) => {
+            log::warn!("等待认证帧超时，关闭连接");
+            None
+        }
+    }
+}
+
 fn encode_server_event(event: ServerEvent, allow_compress: bool) -> (Vec<u8>, bool) {
     match event {
         ServerEvent::Status(status) => (
@@ -403,14 +457,40 @@ fn encode_server_event(event: ServerEvent, allow_compress: bool) -> (Vec<u8>, bo
         ServerEvent::DesktopSize(width, height) => {
             (protocol::encode_desktop_size(width, height).to_vec(), false)
         }
+        ServerEvent::CursorPos(x, y) => (protocol::encode_cursor_pos(x, y).to_vec(), false),
+        ServerEvent::CursorDefault => (
+            protocol::encode_cursor_mode(protocol::CURSOR_MODE_DEFAULT).to_vec(),
+            false,
+        ),
+        ServerEvent::CursorHidden => (
+            protocol::encode_cursor_mode(protocol::CURSOR_MODE_HIDDEN).to_vec(),
+            false,
+        ),
+        ServerEvent::CursorBitmap {
+            hotspot_x,
+            hotspot_y,
+            width,
+            height,
+            data,
+        } => (
+            protocol::encode_cursor_bitmap(hotspot_x, hotspot_y, width, height, &data),
+            false,
+        ),
     }
 }
 
 async fn handle_socket(mut socket: axum::extract::ws::WebSocket, state: Arc<AppState>) {
+    let Ok(_permit) = state.sessions.clone().try_acquire_owned() else {
+        log::warn!("并发会话数已达上限，拒绝新的 RDP 连接");
+        let payload = protocol::encode_status(protocol::STATUS_BUSY, "并发会话数已达上限", false);
+        let _ = socket
+            .send(axum::extract::ws::Message::Binary(payload.into()))
+            .await;
+        return;
+    };
     log::info!("🖥️ WS UPGRADE 等待加密认证帧");
 
-    let Some((auth, client_can_inflate)) = read_auth_frame(&mut socket, &state.crypto_key).await
-    else {
+    let Some((auth, client_can_inflate)) = read_auth_with_timeout(&mut socket, &state).await else {
         return;
     };
 
@@ -424,28 +504,43 @@ async fn handle_socket(mut socket: axum::extract::ws::WebSocket, state: Arc<AppS
     }
     log::info!("🔐 凭据解密成功 (host={}, user={})", auth.host, auth.user);
 
+    let port = if auth.port == 0 { 3389 } else { auth.port };
+    let (width, height) = match normalize_desktop_size(auth.width, auth.height) {
+        Ok(size) => size,
+        Err(detail) => {
+            let payload =
+                protocol::encode_status(protocol::STATUS_AUTH_MISSING, &detail, client_can_inflate);
+            let _ = socket
+                .send(axum::extract::ws::Message::Binary(payload.into()))
+                .await;
+            return;
+        }
+    };
+    let quality = if auth.quality == 0 {
+        state.default_encoding.quality
+    } else {
+        auth.quality.clamp(1, 100)
+    };
     let encoding_opts = EncodingOpts {
         codec: auth.codec.unwrap_or(state.default_encoding.codec),
-        quality: if auth.quality == 0 {
-            state.default_encoding.quality
-        } else {
-            auth.quality
-        },
+        quality,
     };
     log::info!(
-        "🎛️ 编码: {} quality={}",
+        "🎛️ 编码: {} quality={} | 分辨率: {}x{}",
         encoding_opts.codec.as_str(),
-        encoding_opts.quality
+        encoding_opts.quality,
+        width,
+        height
     );
 
     let (session_state, mut rx_block, mut rx_status) = SessionState::new(encoding_opts);
     let params = ConnectParams {
         host: auth.host,
-        port: auth.port,
+        port,
         user: auth.user,
         pass: auth.pass,
-        width: auth.width,
-        height: auth.height,
+        width,
+        height,
     };
     let session = match rdp_session::start_session(params, session_state).await {
         Ok(handle) => handle,
@@ -464,6 +559,7 @@ async fn handle_socket(mut socket: axum::extract::ws::WebSocket, state: Arc<AppS
     };
     let input_tx = session.input_sender();
     let mut sent_blocks: u64 = 0;
+    let mut status_closed = false;
 
     loop {
         tokio::select! {
@@ -521,31 +617,262 @@ async fn handle_socket(mut socket: axum::extract::ws::WebSocket, state: Arc<AppS
                     }
                     None => {
                         // 会话线程结束后 block_tx 会先被释放，先把残留的状态事件发完再退出
-                        while let Ok(event) = rx_status.try_recv() {
-                            let (payload, _) = encode_server_event(event, client_can_inflate);
-                            let _ = socket
-                                .send(axum::extract::ws::Message::Binary(payload.into()))
-                                .await;
+                        loop {
+                            match rx_status.try_recv() {
+                                Ok(event) => {
+                                    let (payload, _) =
+                                        encode_server_event(event, client_can_inflate);
+                                    let _ = socket
+                                        .send(axum::extract::ws::Message::Binary(payload.into()))
+                                        .await;
+                                }
+                                Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
+                                    log::warn!("状态事件积压，跳过 {skipped} 条");
+                                }
+                                Err(_) => break,
+                            }
                         }
                         break;
                     }
                 }
             }
-            Ok(event) = rx_status.recv() => {
-                let (payload, is_error) = encode_server_event(event, client_can_inflate);
-                if socket
-                    .send(axum::extract::ws::Message::Binary(payload.into()))
-                    .await
-                    .is_err()
-                    || is_error
-                {
-                    break;
+            event = rx_status.recv(), if !status_closed => {
+                match event {
+                    Ok(event) => {
+                        let (payload, is_error) = encode_server_event(event, client_can_inflate);
+                        if socket
+                            .send(axum::extract::ws::Message::Binary(payload.into()))
+                            .await
+                            .is_err()
+                            || is_error
+                        {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        log::warn!("状态事件积压，跳过 {skipped} 条");
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        status_closed = true;
+                    }
                 }
             }
         }
     }
     session.stop().await;
     log::info!("🔌 IronRDP 会话已终止");
+}
+
+async fn ssh_ws_handler(
+    Path(date): Path<String>,
+    State(state): State<Arc<AppState>>,
+    ws: axum::extract::ws::WebSocketUpgrade,
+) -> impl IntoResponse {
+    if !today_ok(&date) {
+        return deny().into_response();
+    }
+    ws.max_message_size(MAX_WS_MESSAGE_SIZE)
+        .max_frame_size(MAX_WS_MESSAGE_SIZE)
+        .on_upgrade(move |socket| handle_ssh_socket(socket, state))
+        .into_response()
+}
+
+async fn handle_ssh_socket(mut socket: axum::extract::ws::WebSocket, state: Arc<AppState>) {
+    let Ok(_permit) = state.sessions.clone().try_acquire_owned() else {
+        log::warn!("并发会话数已达上限，拒绝新的 SSH 连接");
+        let payload = protocol::encode_status(protocol::STATUS_BUSY, "并发会话数已达上限", false);
+        let _ = socket
+            .send(axum::extract::ws::Message::Binary(payload.into()))
+            .await;
+        return;
+    };
+    log::info!("💻 WS UPGRADE 等待 SSH 加密认证帧");
+
+    let Some((auth, client_can_inflate)) = read_auth_with_timeout(&mut socket, &state).await else {
+        return;
+    };
+
+    if auth.host.is_empty() || auth.user.is_empty() {
+        let payload =
+            protocol::encode_status(protocol::STATUS_AUTH_MISSING, "host/user 为空", false);
+        let _ = socket
+            .send(axum::extract::ws::Message::Binary(payload.into()))
+            .await;
+        return;
+    }
+
+    let port = if auth.port == 0 { 22 } else { auth.port };
+    let cols = if auth.width == 0 {
+        80
+    } else {
+        auth.width.clamp(1, MAX_TERMINAL_COLS)
+    };
+    let rows = if auth.height == 0 {
+        24
+    } else {
+        auth.height.clamp(1, MAX_TERMINAL_ROWS)
+    };
+    log::info!(
+        "🔐 SSH 凭据解密成功 (host={}:{}, user={}, {}x{})",
+        auth.host,
+        port,
+        auth.user,
+        cols,
+        rows
+    );
+
+    let (event_tx, mut event_rx) = mpsc::channel::<ssh_session::SshEvent>(64);
+    let session = ssh_session::start_session(
+        ssh_session::SshConnectParams {
+            host: auth.host,
+            port,
+            user: auth.user,
+            pass: auth.pass,
+            cols,
+            rows,
+        },
+        state.ssh_known_hosts.clone(),
+        event_tx,
+    );
+    let mut sent_bytes: u64 = 0;
+    let mut pending_events: std::collections::VecDeque<ssh_session::SshEvent> =
+        std::collections::VecDeque::new();
+
+    loop {
+        if let Some(event) = pending_events.pop_front() {
+            if !send_ssh_event(&mut socket, event, client_can_inflate, &mut sent_bytes).await {
+                break;
+            }
+            continue;
+        }
+        tokio::select! {
+            msg = socket.recv() => {
+                match msg {
+                    None | Some(Err(_)) | Some(Ok(axum::extract::ws::Message::Close(_))) => {
+                        log::info!("💻 SSH DISCONNECT (sent {})", sent_bytes);
+                        break;
+                    }
+                    Some(Ok(axum::extract::ws::Message::Binary(data))) => {
+                        match data.first().copied() {
+                            Some(protocol::C2S_PING) => {
+                                if data.len() >= 5 {
+                                    let t = u32::from_le_bytes([data[1], data[2], data[3], data[4]]);
+                                    let pong = protocol::encode_pong(t);
+                                    if socket
+                                        .send(axum::extract::ws::Message::Binary(pong.to_vec().into()))
+                                        .await
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                            Some(_) => match protocol::parse_ssh_input(&data) {
+                                Ok(protocol::SshInput::Data(bytes)) => {
+                                    if !session.send_input(bytes).await {
+                                        log::warn!("SSH 输入通道已关闭");
+                                    }
+                                }
+                                Ok(protocol::SshInput::Resize { cols, rows }) => {
+                                    session.resize(cols, rows).await;
+                                }
+                                Err(e) => log::warn!("SSH 输入解析失败: {}", e),
+                            },
+                            None => {}
+                        }
+                    }
+                    Some(Ok(_)) => {}
+                }
+            }
+            event = event_rx.recv() => {
+                match event {
+                    Some(ssh_session::SshEvent::Output(bytes)) => {
+                        // 把队列中积压的连续输出合并进同一帧，减少小帧数量和系统调用。
+                        let mut payload = protocol::encode_ssh_output(&bytes);
+                        while payload.len() - 5 < SSH_OUTPUT_BATCH_BYTES {
+                            match event_rx.try_recv() {
+                                Ok(ssh_session::SshEvent::Output(more)) => {
+                                    if payload.len() - 5 + more.len() > SSH_OUTPUT_BATCH_BYTES {
+                                        pending_events
+                                            .push_back(ssh_session::SshEvent::Output(more));
+                                        break;
+                                    }
+                                    payload.extend_from_slice(&more);
+                                }
+                                Ok(other) => {
+                                    pending_events.push_back(other);
+                                    break;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        let total = (payload.len() - 5) as u32;
+                        payload[1..5].copy_from_slice(&total.to_le_bytes());
+                        sent_bytes += u64::from(total);
+                        if socket
+                            .send(axum::extract::ws::Message::Binary(payload.into()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Some(other) => {
+                        if !send_ssh_event(&mut socket, other, client_can_inflate, &mut sent_bytes)
+                            .await
+                        {
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+
+    session.stop().await;
+    log::info!("🔌 SSH 会话已终止");
+}
+
+/// 处理单个 SSH 事件，返回 false 表示应结束 WebSocket 循环。
+async fn send_ssh_event(
+    socket: &mut axum::extract::ws::WebSocket,
+    event: ssh_session::SshEvent,
+    client_can_inflate: bool,
+    sent_bytes: &mut u64,
+) -> bool {
+    match event {
+        ssh_session::SshEvent::Ready => {
+            let payload =
+                protocol::encode_status(protocol::STATUS_SSH_READY, "", client_can_inflate);
+            socket
+                .send(axum::extract::ws::Message::Binary(payload.into()))
+                .await
+                .is_ok()
+        }
+        ssh_session::SshEvent::Output(bytes) => {
+            *sent_bytes += bytes.len() as u64;
+            let payload = protocol::encode_ssh_output(&bytes);
+            socket
+                .send(axum::extract::ws::Message::Binary(payload.into()))
+                .await
+                .is_ok()
+        }
+        ssh_session::SshEvent::Exit { code, detail } => {
+            let payload = protocol::encode_ssh_exit(code, &detail);
+            let _ = socket
+                .send(axum::extract::ws::Message::Binary(payload.into()))
+                .await;
+            false
+        }
+        ssh_session::SshEvent::Error { code, detail } => {
+            let payload = protocol::encode_status(code, &detail, client_can_inflate);
+            let _ = socket
+                .send(axum::extract::ws::Message::Binary(payload.into()))
+                .await;
+            false
+        }
+    }
 }
 
 async fn not_found() -> impl IntoResponse {
@@ -633,6 +960,10 @@ const USAGE: &str = "\
   -listen, --listen <地址>     监听地址，默认 :53389（等价于 0.0.0.0:53389）
   -codec, --codec <编码>       图像编码: webp-lossless | webp | jpeg | png，默认 webp-lossless
   -quality, --quality <1-100>  编码质量，默认 50
+  -ssh-known-hosts, --ssh-known-hosts <路径>
+                               SSH 主机指纹记录文件，首次连接自动信任并追加；不指定时仅内存记录
+  -max-sessions, --max-sessions <1-1024>
+                               并发会话数上限，默认 16
   -h, --help                   显示帮助";
 
 #[derive(Debug)]
@@ -640,12 +971,16 @@ struct Cli {
     listen: String,
     codec: Codec,
     quality: u8,
+    ssh_known_hosts: Option<String>,
+    max_sessions: usize,
 }
 
 fn parse_cli_from(args: &[String]) -> Result<Cli, String> {
     let mut listen = ":53389".to_string();
     let mut codec = Codec::WebpLossless;
     let mut quality: u8 = 50;
+    let mut ssh_known_hosts: Option<String> = None;
+    let mut max_sessions: usize = 16;
     let mut i = 0;
     while i < args.len() {
         let flag = args[i].as_str();
@@ -682,6 +1017,29 @@ fn parse_cli_from(args: &[String]) -> Result<Cli, String> {
                 quality = parsed;
                 i += 2;
             }
+            "-ssh-known-hosts" | "--ssh-known-hosts" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| format!("{flag} 缺少参数值"))?;
+                if value.is_empty() {
+                    return Err(format!("{flag} 参数值不能为空"));
+                }
+                ssh_known_hosts = Some(value.clone());
+                i += 2;
+            }
+            "-max-sessions" | "--max-sessions" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| format!("{flag} 缺少参数值"))?;
+                let parsed: usize = value
+                    .parse()
+                    .map_err(|_| format!("无效的并发会话数上限: {value}"))?;
+                if !(1..=1024).contains(&parsed) {
+                    return Err(format!("并发会话数上限必须在 1-1024 之间: {parsed}"));
+                }
+                max_sessions = parsed;
+                i += 2;
+            }
             other => return Err(format!("未知参数: {other}")),
         }
     }
@@ -689,6 +1047,8 @@ fn parse_cli_from(args: &[String]) -> Result<Cli, String> {
         listen,
         codec,
         quality,
+        ssh_known_hosts,
+        max_sessions,
     })
 }
 
@@ -707,31 +1067,39 @@ async fn main() -> Result<()> {
 
     let cli = parse_cli().map_err(|err| anyhow::anyhow!("{err}\n\n{USAGE}"))?;
     let listen = cli.listen;
+    let max_sessions = cli.max_sessions;
     let encoding_opts = EncodingOpts {
         codec: cli.codec,
         quality: cli.quality,
     };
+    let ssh_known_hosts_path = cli.ssh_known_hosts.map(std::path::PathBuf::from);
+    let ssh_known_hosts = ssh_known_hosts_path.clone();
 
     let state = Arc::new(AppState {
         crypto_key: crypto::CryptoKey::generate(),
         default_encoding: encoding_opts.clone(),
+        ssh_known_hosts: Arc::new(std::sync::Mutex::new(ssh_session::KnownHosts::load(
+            ssh_known_hosts_path,
+        ))),
+        sessions: Arc::new(tokio::sync::Semaphore::new(max_sessions)),
     });
 
     async fn time_html(
         Path(date): axum::extract::Path<String>,
         State(state): State<Arc<AppState>>,
     ) -> impl IntoResponse {
+        use axum::http::header;
         if !today_ok(&date) {
             return Err((StatusCode::NOT_FOUND, String::new()));
         }
         let html = index_html::html().replace("__AES_KEY_B64__", &state.crypto_key.to_b64());
         Ok((
             [
-                (axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8"),
-                (
-                    axum::http::header::CACHE_CONTROL,
-                    "no-cache, no-store, must-revalidate",
-                ),
+                (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                (header::CACHE_CONTROL, "no-cache, no-store, must-revalidate"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                (header::REFERRER_POLICY, "no-referrer"),
+                (header::X_FRAME_OPTIONS, "DENY"),
             ],
             html,
         ))
@@ -742,8 +1110,8 @@ async fn main() -> Result<()> {
         .route("/time{date}/health", get(health))
         .route("/healthz", get(healthz))
         .route("/time{date}/ws", get(ws_handler))
+        .route("/time{date}/ssh", get(ssh_ws_handler))
         .fallback(get(not_found))
-        .layer(CorsLayer::permissive())
         .with_state(state);
 
     let bind_addr = if listen.starts_with(':') {
@@ -758,10 +1126,17 @@ async fn main() -> Result<()> {
         utc_today()
     );
     log::info!("   RDP: IronRDP (native Rust, no subprocess)");
+    log::info!("   SSH: russh (native Rust, PTY shell)");
+    if let Some(path) = &ssh_known_hosts {
+        log::info!("   SSH known_hosts: {}", path.display());
+    } else {
+        log::info!("   SSH known_hosts: 仅内存记录（未指定 -ssh-known-hosts）");
+    }
     log::info!(
-        "   编码: {} quality={} | 传输: WebSocket binary | Delta: ON",
+        "   编码: {} quality={} | 传输: WebSocket binary | Delta: ON | 并发上限: {}",
         encoding_opts.codec.as_str(),
-        encoding_opts.quality
+        encoding_opts.quality,
+        max_sessions
     );
 
     axum::serve(listener, app).await?;
@@ -894,6 +1269,8 @@ mod tests {
         assert_eq!(cli.listen, ":53389");
         assert_eq!(cli.codec, Codec::WebpLossless);
         assert_eq!(cli.quality, 50);
+        assert_eq!(cli.ssh_known_hosts, None);
+        assert_eq!(cli.max_sessions, 16);
 
         let args: Vec<String> = [
             "-listen",
@@ -902,6 +1279,10 @@ mod tests {
             "jpeg",
             "-quality",
             "75",
+            "-ssh-known-hosts",
+            "/tmp/known_hosts",
+            "-max-sessions",
+            "8",
         ]
         .iter()
         .map(|arg| arg.to_string())
@@ -910,6 +1291,8 @@ mod tests {
         assert_eq!(cli.listen, "127.0.0.1:8080");
         assert_eq!(cli.codec, Codec::Jpeg);
         assert_eq!(cli.quality, 75);
+        assert_eq!(cli.ssh_known_hosts.as_deref(), Some("/tmp/known_hosts"));
+        assert_eq!(cli.max_sessions, 8);
 
         let bad = |args: &[&str]| {
             let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
@@ -920,5 +1303,58 @@ mod tests {
         assert!(bad(&["-quality", "abc"]).contains("无效"));
         assert!(bad(&["--unknown"]).contains("未知参数"));
         assert!(bad(&["-listen"]).contains("缺少参数值"));
+        assert!(bad(&["-ssh-known-hosts"]).contains("缺少参数值"));
+        assert!(bad(&["-max-sessions", "0"]).contains("1-1024"));
+        assert!(bad(&["-max-sessions", "1025"]).contains("1-1024"));
+        assert!(bad(&["-max-sessions", "abc"]).contains("无效"));
+        assert!(bad(&["-max-sessions"]).contains("缺少参数值"));
+    }
+
+    #[test]
+    fn desktop_size_normalization_defaults_and_limits() {
+        assert_eq!(normalize_desktop_size(0, 0).unwrap(), (1920, 1080));
+        assert_eq!(normalize_desktop_size(1280, 720).unwrap(), (1280, 720));
+        assert_eq!(normalize_desktop_size(7680, 4320).unwrap(), (7680, 4320));
+        assert!(normalize_desktop_size(0, 720).is_err());
+        assert!(normalize_desktop_size(1280, 0).is_err());
+        assert!(normalize_desktop_size(639, 720).is_err());
+        assert!(normalize_desktop_size(1280, 479).is_err());
+        assert!(normalize_desktop_size(7681, 4320).is_err());
+        assert!(normalize_desktop_size(1920, 4321).is_err());
+    }
+
+    #[test]
+    fn server_event_encoding_covers_cursor_messages() {
+        let (payload, is_error) = encode_server_event(ServerEvent::CursorPos(10, 20), false);
+        assert!(!is_error);
+        assert_eq!(payload, [protocol::S2C_CURSOR_POS, 10, 0, 20, 0]);
+
+        let (payload, is_error) = encode_server_event(ServerEvent::CursorDefault, false);
+        assert!(!is_error);
+        assert_eq!(
+            payload,
+            [protocol::S2C_CURSOR, protocol::CURSOR_MODE_DEFAULT]
+        );
+
+        let (payload, is_error) = encode_server_event(ServerEvent::CursorHidden, false);
+        assert!(!is_error);
+        assert_eq!(
+            payload,
+            [protocol::S2C_CURSOR, protocol::CURSOR_MODE_HIDDEN]
+        );
+
+        let rgba = vec![9u8; 16];
+        let (payload, is_error) = encode_server_event(
+            ServerEvent::CursorBitmap {
+                hotspot_x: 1,
+                hotspot_y: 2,
+                width: 2,
+                height: 2,
+                data: Arc::new(rgba.clone()),
+            },
+            false,
+        );
+        assert!(!is_error);
+        assert_eq!(payload, protocol::encode_cursor_bitmap(1, 2, 2, 2, &rgba));
     }
 }

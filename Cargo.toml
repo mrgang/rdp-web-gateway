@@ -8,7 +8,7 @@ license = "MIT"
 readme = "README.md"
 
 [dependencies]
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync"] }
 
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 webp = "0.3"
@@ -20,12 +20,18 @@ ironrdp-tls = { version = "0.2", features = ["rustls-ring"] }
 # 通过 feature 统一为 ironrdp-client 启用 TLS WebSocket 支持，不能删除
 tokio-tungstenite = { version = "0.29", features = ["rustls-tls-native-roots"] }
 ironrdp-pdu = "0.9"
+# 0.57+ 的 rand_core / 椭圆曲线依赖与 ironrdp-connector 间接依赖的 picky
+# （固定 ecdsa =0.17.0-rc.22、ed25519-dalek =3.0.0-rc.1）冲突，固定在 0.56.0；
+# 其 ssh-key fork 与 rsa 0.10.0-rc.18 不兼容，关闭 rsa 特性，仅支持 ed25519 / ECDSA 主机密钥。
+russh = { version = "=0.56.0", default-features = false, features = [
+    "ring",
+] }
 smallvec = "1"
 aes-gcm = "0.11.0-rc.4"
 base64 = "0.22"
 rand = "0.9"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-tower-http = { version = "0.6", features = ["cors"] }
+rayon = "1"
 
 anyhow = "1"
 

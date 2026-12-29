@@ -1,0 +1,12 @@
+{
+  "name": "rdp-web-gateway-frontend",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:frontend": "node scripts/minify-frontend.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0",
+    "html-minifier-terser": "^7.2.0"
+  }
+}

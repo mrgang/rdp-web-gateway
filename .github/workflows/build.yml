@@ -18,6 +18,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Verify embedded frontend is up to date
+        run: |
+          npm ci
+          npm run build:frontend
+          git diff --exit-code -- src/index_html.rs
       - name: Check formatting
         run: cargo fmt --check
       - name: Run tests

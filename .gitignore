@@ -1,6 +1,7 @@
 /target/
 /dist/
 /.cargo/
+node_modules/
 *.pdb
 .DS_Store
 /.workbuddy-ai

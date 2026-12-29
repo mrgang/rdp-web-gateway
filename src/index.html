@@ -21,6 +21,8 @@
     --accent: #4c9aff;
     --accent-hover: #3a7fdf;
     --accent-glow: rgba(76, 154, 255, 0.25);
+    --ssh-accent: #2bbd7e;
+    --ssh-accent-glow: rgba(43, 189, 126, 0.25);
     --text-primary: #f0f0f0;
     --text-secondary: #b8b9c4;
     --text-muted: #7c7f8c;
@@ -182,20 +184,34 @@
   }
 
   
-  #configForm {
+  #configWrap {
+    margin: 5vh auto;
+    max-width: 960px;
+    width: 94%;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 24px;
+    align-items: stretch;
+  }
+
+  .config-card {
     background: var(--bg-secondary);
     border-radius: var(--radius-lg);
-    margin: 5vh auto;
-    max-width: 460px;
-    width: 90%;
     padding: 28px 26px;
     box-shadow: var(--shadow-md);
     border: 1px solid rgba(76, 154, 255, 0.2);
     backdrop-filter: blur(2px);
     transition: all 0.25s;
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
   }
 
-  #configForm h3 {
+  .config-card.ssh-card {
+    border-color: rgba(43, 189, 126, 0.25);
+  }
+
+  .config-card h3 {
     font-size: 1.6rem;
     font-weight: 600;
     margin-bottom: 20px;
@@ -207,6 +223,42 @@
     display: flex;
     align-items: center;
     gap: 10px;
+  }
+
+  .config-card.ssh-card h3 {
+    background: linear-gradient(120deg, #fff, var(--ssh-accent));
+    -webkit-background-clip: text;
+    background-clip: text;
+  }
+
+  .card-badge {
+    font-size: 0.66rem;
+    font-weight: 600;
+    letter-spacing: 0.2px;
+    padding: 3px 8px;
+    border-radius: 999px;
+    background: rgba(76, 154, 255, 0.16);
+    color: #8fc1ff;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .config-card.ssh-card .card-badge {
+    background: rgba(43, 189, 126, 0.16);
+    color: #7fe3b5;
+  }
+
+  .ssh-card .input-wrapper input:focus,
+  .ssh-card .input-wrapper select:focus {
+    border-color: var(--ssh-accent);
+    box-shadow: 0 0 0 3px var(--ssh-accent-glow);
+  }
+
+  .card-hint {
+    font-size: 0.74rem;
+    color: var(--text-muted);
+    line-height: 1.5;
+    margin-top: 2px;
   }
 
   .input-group {
@@ -289,6 +341,11 @@
     margin-top: 20px;
   }
 
+  .config-card .connect-wrapper {
+    margin-top: auto;
+    padding-top: 20px;
+  }
+
   .connect-btn {
     background: linear-gradient(95deg, var(--accent), #3a7ad4);
     border: none;
@@ -310,6 +367,23 @@
     box-shadow: 0 8px 18px rgba(76, 154, 255, 0.4);
   }
 
+  .connect-btn.ssh {
+    background: linear-gradient(95deg, var(--ssh-accent), #1f8a5a);
+    box-shadow: 0 4px 12px rgba(43, 189, 126, 0.3);
+  }
+
+  .connect-btn.ssh:hover {
+    background: linear-gradient(95deg, #35c98a, #248f61);
+    box-shadow: 0 8px 18px rgba(43, 189, 126, 0.4);
+  }
+
+  button:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+    transform: none;
+    box-shadow: none;
+  }
+
   
   #screen {
     flex: 1;
@@ -322,7 +396,7 @@
     transition: all 0.2s;
   }
 
-  canvas {
+  #canvas {
     background: #000;
     border-radius: 12px;
     box-shadow: 0 12px 28px rgba(0, 0, 0, 0.5);
@@ -331,9 +405,51 @@
     cursor: crosshair;
   }
 
-  #screen:focus-within canvas {
+  #canvas.cursor-hidden {
+    cursor: none;
+  }
+
+  #screen:focus-within #canvas {
     outline: 2px solid var(--accent);
     outline-offset: 4px;
+  }
+
+  #canvasWrap {
+    position: relative;
+    line-height: 0;
+    flex: none;
+  }
+
+  #cursorLayer {
+    position: absolute;
+    left: 0;
+    top: 0;
+    pointer-events: none;
+    display: none;
+  }
+
+  #terminalScreen {
+    flex: 1;
+    min-height: 0;
+    display: none;
+    background: radial-gradient(circle at 20% 30%, #121418, #030507);
+    padding: 20px;
+  }
+
+  #terminal {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    background: #000;
+    border-radius: 12px;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    box-shadow: 0 12px 28px rgba(0, 0, 0, 0.5);
+    overflow: hidden;
+  }
+
+  #terminal .xterm {
+    height: 100%;
+    padding: 8px 4px 8px 10px;
   }
 
   
@@ -379,6 +495,13 @@
   }
 
   
+  @media (max-width: 900px) {
+    #configWrap {
+      grid-template-columns: 1fr;
+      max-width: 460px;
+    }
+  }
+
   @media (max-width: 560px) {
     #toolbar {
       padding: 8px 12px;
@@ -412,7 +535,7 @@
     <span class="net-stat-item"><span class="net-stat-label">延迟</span><span class="net-stat-value" id="netRtt">--ms</span></span>
     <span class="net-stat-item"><span class="net-stat-label">↓</span><span class="net-stat-value" id="netRx">--KB/s</span></span>
     <span class="net-stat-item"><span class="net-stat-label">↑</span><span class="net-stat-value" id="netTx">--KB/s</span></span>
-    <span class="net-stat-item"><span class="net-stat-label">帧</span><span class="net-stat-value" id="netFps">--fps</span></span>
+    <span class="net-stat-item" id="netFpsItem"><span class="net-stat-label">帧</span><span class="net-stat-value" id="netFps">--fps</span></span>
   </div>
   <div class="toolbar-buttons">
     <button id="btnCad" style="display:none;">🔒 Ctrl+Alt+Del</button>
@@ -421,8 +544,9 @@
   </div>
 </div>
 
-<div id="configForm">
-  <h3>🔐 远程会话</h3>
+<div id="configWrap">
+  <div class="config-card" id="rdpCard">
+    <h3>🖥️ 远程桌面 <span class="card-badge">RDP · 现有</span></h3>
   <div class="input-group">
     <label>🌐 服务器地址</label>
     <div class="input-wrapper">
@@ -485,14 +609,70 @@
     </div>
   </div>
   <div class="connect-wrapper">
-    <button class="connect-btn" id="connectBtn">🚀 建立连接</button>
+    <button class="connect-btn" id="connectBtn">🚀 建立 RDP 连接</button>
+  </div>
+  </div>
+
+  <div class="config-card ssh-card" id="sshCard">
+    <h3>💻 SSH 远程终端 <span class="card-badge">SSH · 新增</span></h3>
+    <div class="input-group">
+      <label>🌐 服务器地址</label>
+      <div class="input-wrapper">
+        <input type="text" id="sshHost" value="" placeholder="IP 或 主机名">
+        <button class="clear-btn" data-target="sshHost" type="button" aria-label="清除">✕</button>
+      </div>
+    </div>
+    <div class="input-group">
+      <label>🔌 端口</label>
+      <div class="input-wrapper">
+        <input type="number" id="sshPort" value="22" placeholder="端口号">
+        <button class="clear-btn" data-target="sshPort" type="button" aria-label="清除">✕</button>
+      </div>
+    </div>
+    <div class="input-group">
+      <label>👤 用户名</label>
+      <div class="input-wrapper">
+        <input type="text" id="sshUser" value="" placeholder="root / ubuntu">
+        <button class="clear-btn" data-target="sshUser" type="button" aria-label="清除">✕</button>
+      </div>
+    </div>
+    <div class="input-group">
+      <label>🔑 密码</label>
+      <div class="input-wrapper">
+        <input type="password" id="sshPass" value="" placeholder="●●●●●●●●">
+        <button class="clear-btn" data-target="sshPass" type="button" aria-label="清除">✕</button>
+      </div>
+      <div style="margin-top:8px; display:flex; align-items:center; gap:6px; font-size:0.8rem; color:var(--text-secondary);">
+        <input type="checkbox" id="sshRemember" style="cursor:pointer;">
+        <label for="sshRemember" style="cursor:pointer; margin:0; font-size:0.8rem;">记住密码（本机浏览器）</label>
+      </div>
+    </div>
+    <div class="input-group">
+      <label>🔠 终端字号</label>
+      <div class="input-wrapper">
+        <select id="sshFontSize" style="flex:1; padding:12px 14px; background:var(--bg-primary); color:var(--text-primary); border:1px solid var(--border); border-radius:10px; outline:none; font-size:0.92rem; cursor:pointer;">
+          <option value="12">12 px</option>
+          <option value="14" selected>14 px</option>
+          <option value="16">16 px</option>
+          <option value="18">18 px</option>
+        </select>
+      </div>
+    </div>
+    <div class="card-hint">终端尺寸随窗口自动适配 · 首次连接将自动信任并记录主机指纹</div>
+    <div class="connect-wrapper">
+      <button class="connect-btn ssh" id="sshConnectBtn">🚀 建立 SSH 连接</button>
+    </div>
   </div>
 </div>
 
 <div id="screen" style="display:none;">
-  <canvas id="canvas" width="800" height="600"></canvas>
+  <div id="canvasWrap">
+    <canvas id="canvas" width="800" height="600"></canvas>
+    <canvas id="cursorLayer" aria-hidden="true"></canvas>
+  </div>
   <textarea id="imeInput" aria-hidden="true" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" style="position:fixed; left:-9999px; top:0; width:1px; height:1px; opacity:0; pointer-events:none;"></textarea>
 </div>
+<div id="terminalScreen"><div id="terminal"></div></div>
 <div id="log"></div>
 
 <script>
@@ -623,8 +803,12 @@
 
   const C2S_AUTH = 0x01, C2S_MOUSEMOVE = 0x02, C2S_MOUSEDOWN = 0x03, C2S_MOUSEUP = 0x04,
         C2S_WHEEL = 0x05, C2S_KEYDOWN = 0x06, C2S_KEYUP = 0x07, C2S_SPECIAL = 0x08,
-        C2S_PING = 0x09, C2S_TEXT = 0x0A;
-  const S2C_FRAME = 0x01, S2C_STATUS = 0x02, S2C_DESKTOP_SIZE = 0x03, S2C_PONG = 0x04;
+        C2S_PING = 0x09, C2S_TEXT = 0x0A,
+        C2S_SSH_DATA = 0x20, C2S_SSH_RESIZE = 0x21;
+  const S2C_FRAME = 0x01, S2C_STATUS = 0x02, S2C_DESKTOP_SIZE = 0x03, S2C_PONG = 0x04,
+        S2C_CURSOR_POS = 0x05, S2C_CURSOR = 0x06,
+        S2C_SSH_OUTPUT = 0x20, S2C_SSH_EXIT = 0x21;
+  const CURSOR_MODE_HIDDEN = 0, CURSOR_MODE_DEFAULT = 1, CURSOR_MODE_BITMAP = 2;
   const SPECIAL_CTRL_ALT_DEL = 1;
   const CODEC_WIRE = { 'webp-lossless': 1, 'webp': 2, 'jpeg': 3, 'png': 4 };
   const AUTH_VERSION = 1;
@@ -690,19 +874,31 @@
 
   (function(){
     const canvas = document.getElementById('canvas');
+    const cursorLayer = document.getElementById('cursorLayer');
+    const cursorCtx = cursorLayer ? cursorLayer.getContext('2d') : null;
     const imeInput = document.getElementById('imeInput');
     const ctx = canvas.getContext('2d');
     const statusSpan = document.getElementById('status');
     const logDiv = document.getElementById('log');
-    const configFormDiv = document.getElementById('configForm');
+    const configWrapDiv = document.getElementById('configWrap');
     const screenDiv = document.getElementById('screen');
+    const terminalScreenDiv = document.getElementById('terminalScreen');
+    const terminalEl = document.getElementById('terminal');
     const btnCad = document.getElementById('btnCad');
     const btnLog = document.getElementById('btnLog');
     const btnDisconnect = document.getElementById('btnDisconnect');
     const connectBtn = document.getElementById('connectBtn');
+    const sshConnectBtn = document.getElementById('sshConnectBtn');
+    const netFpsItem = document.getElementById('netFpsItem');
 
     let ws = null;
     let connected = false;
+    let activeMode = null;
+    let intentionalClose = false;
+    let term = null;
+    let fitAddon = null;
+    let xtermLoadPromise = null;
+    let sshResizeTimer = null;
     const pressedKeys = new Map();
     const pressedPointers = new Map();
     let lastMousePosition = { x: 0, y: 0 };
@@ -717,6 +913,12 @@
     let lastQueuedFrameWidth = 0;
     let lastQueuedFrameHeight = 0;
     let bitmapRenderGeneration = 0;
+    let cursorMode = CURSOR_MODE_DEFAULT;
+    let cursorBitmapWidth = 0;
+    let cursorBitmapHeight = 0;
+    let cursorHotspotX = 0;
+    let cursorHotspotY = 0;
+    let cursorPos = { x: 0, y: 0 };
 
 
     let netBytesRx = 0;
@@ -791,24 +993,43 @@
       else statusSpan.style.borderLeft = 'none';
     }
 
-    function setUIMode(connectedFlag) {
-      if (connectedFlag) {
-        configFormDiv.style.display = 'none';
+    function setUIMode(mode) {
+      if (mode === 'rdp') {
+        configWrapDiv.style.display = 'none';
         screenDiv.style.display = 'flex';
+        terminalScreenDiv.style.display = 'none';
         btnCad.style.display = 'inline-flex';
         btnLog.style.display = 'inline-flex';
         btnDisconnect.style.display = 'inline-flex';
+        if (netFpsItem) netFpsItem.style.display = '';
         setTimeout(() => {
           imeInput.focus();
           fitCanvasToViewport();
         }, 200);
-      } else {
-        configFormDiv.style.display = 'block';
+      } else if (mode === 'ssh') {
+        configWrapDiv.style.display = 'none';
         screenDiv.style.display = 'none';
+        terminalScreenDiv.style.display = 'flex';
+        btnCad.style.display = 'none';
+        btnLog.style.display = 'inline-flex';
+        btnDisconnect.style.display = 'inline-flex';
+        if (netFpsItem) netFpsItem.style.display = 'none';
+        updateCursorDisplay();
+        setTimeout(() => {
+          fitTerminal();
+          if (term) term.focus();
+        }, 100);
+      } else {
+        configWrapDiv.style.display = '';
+        screenDiv.style.display = 'none';
+        terminalScreenDiv.style.display = 'none';
         btnCad.style.display = 'none';
         btnLog.style.display = 'none';
         btnDisconnect.style.display = 'none';
+        if (netFpsItem) netFpsItem.style.display = '';
+        updateCursorDisplay();
         if (imeInput) imeInput.blur();
+        if (term) term.blur();
         if (canvas) {
           ctx.clearRect(0, 0, canvas.width, canvas.height);
         }
@@ -834,6 +1055,7 @@
       desktopHeight = 0;
       wheelAccum = 0;
       statusChain = Promise.resolve();
+      resetCursorState();
     }
 
     function sendBinary(bytes) {
@@ -919,6 +1141,47 @@
       if (document.hidden) releasePressedInputs();
     });
 
+    function updateCursorDisplay() {
+      if (!cursorLayer || !canvas) return;
+      if (!connected || activeMode !== 'rdp' || cursorMode === CURSOR_MODE_DEFAULT) {
+        cursorLayer.style.display = 'none';
+        canvas.classList.remove('cursor-hidden');
+        return;
+      }
+      if (cursorMode === CURSOR_MODE_HIDDEN) {
+        cursorLayer.style.display = 'none';
+        canvas.classList.add('cursor-hidden');
+        return;
+      }
+      // 自定义位图光标：隐藏本地光标，按桌面坐标与显示缩放定位叠加层
+      canvas.classList.add('cursor-hidden');
+      const cw = canvas.clientWidth;
+      const ch = canvas.clientHeight;
+      if (!cw || !ch || !canvas.width || !canvas.height || !cursorBitmapWidth || !cursorBitmapHeight) {
+        cursorLayer.style.display = 'none';
+        return;
+      }
+      const scaleX = cw / canvas.width;
+      const scaleY = ch / canvas.height;
+      const left = (cursorPos.x - cursorHotspotX) * scaleX + canvas.clientLeft;
+      const top = (cursorPos.y - cursorHotspotY) * scaleY + canvas.clientTop;
+      cursorLayer.style.display = 'block';
+      cursorLayer.style.left = left + 'px';
+      cursorLayer.style.top = top + 'px';
+      cursorLayer.style.width = Math.max(1, Math.round(cursorBitmapWidth * scaleX)) + 'px';
+      cursorLayer.style.height = Math.max(1, Math.round(cursorBitmapHeight * scaleY)) + 'px';
+    }
+
+    function resetCursorState() {
+      cursorMode = CURSOR_MODE_DEFAULT;
+      cursorBitmapWidth = 0;
+      cursorBitmapHeight = 0;
+      cursorHotspotX = 0;
+      cursorHotspotY = 0;
+      cursorPos = { x: 0, y: 0 };
+      updateCursorDisplay();
+    }
+
     function fitCanvasToViewport() {
       if (!canvas.width || !canvas.height) return;
 
@@ -929,6 +1192,7 @@
       const ratio = Math.min(availW / canvas.width, availH / canvas.height, 1.0);
       canvas.style.width = Math.floor(canvas.width * ratio) + 'px';
       canvas.style.height = Math.floor(canvas.height * ratio) + 'px';
+      updateCursorDisplay();
     }
 
     function setDesktopSize(width, height) {
@@ -943,20 +1207,19 @@
     }
 
     window.addEventListener('resize', () => {
+      if (activeMode === 'ssh') scheduleSshFit();
       if (canvas.width > 0 && screenDiv.style.display !== 'none') fitCanvasToViewport();
     });
 
     function getCanvasCoords(e) {
       const rect = canvas.getBoundingClientRect();
-      const style = window.getComputedStyle(canvas);
-      const contentLeft = rect.left + parseFloat(style.borderLeftWidth);
-      const contentTop = rect.top + parseFloat(style.borderTopWidth);
       const contentWidth = canvas.clientWidth;
       const contentHeight = canvas.clientHeight;
+      if (!contentWidth || !contentHeight) return { x: 0, y: 0 };
       const scaleX = canvas.width / contentWidth;
       const scaleY = canvas.height / contentHeight;
-      const x = (e.clientX - contentLeft) * scaleX;
-      const y = (e.clientY - contentTop) * scaleY;
+      const x = (e.clientX - rect.left - canvas.clientLeft) * scaleX;
+      const y = (e.clientY - rect.top - canvas.clientTop) * scaleY;
       return {
         x: Math.max(0, Math.min(canvas.width - 1, Math.round(x))),
         y: Math.max(0, Math.min(canvas.height - 1, Math.round(y)))
@@ -1125,13 +1388,20 @@
 
     const STATUS_TEXT = {
       0x01: '桌面已就绪',
+      0x02: 'SSH 会话已就绪',
       0x10: 'RDP 连接失败',
       0x11: 'RDP 会话已断开',
       0x12: 'RDP 会话异常中断',
       0x13: 'RDP 会话初始化失败',
       0x14: '认证失败',
       0x15: '认证失败',
-      0x16: 'RDP 启动失败'
+      0x16: 'RDP 启动失败',
+      0x20: 'SSH 连接失败',
+      0x21: 'SSH 认证失败',
+      0x22: 'SSH 主机密钥校验失败',
+      0x23: 'SSH 会话已断开',
+      0x24: 'SSH 会话启动失败',
+      0x30: '服务器繁忙'
     };
 
     async function handleStatus(code, flags, detailBytes) {
@@ -1152,10 +1422,19 @@
       if (code === 0x01) {
         if (!connected) {
           connected = true;
-          setUIMode(true);
+          setUIMode('rdp');
         }
         updateStatus('已连接 · 会话活跃', 'success');
         addLog('✅ 远程桌面已就绪，可以操作鼠标键盘');
+        return;
+      }
+      if (code === 0x02) {
+        if (!connected) {
+          connected = true;
+          setUIMode('ssh');
+        }
+        updateStatus('已连接 · SSH 会话活跃', 'success');
+        addLog('✅ SSH 会话已就绪，可以开始输入命令');
         return;
       }
       updateStatus(text, 'info');
@@ -1183,6 +1462,65 @@
         }
         return;
       }
+      if (tag === S2C_CURSOR_POS) {
+        if (view.byteLength < 5) return;
+        cursorPos = { x: view.getUint16(1, true), y: view.getUint16(3, true) };
+        updateCursorDisplay();
+        return;
+      }
+      if (tag === S2C_CURSOR) {
+        if (view.byteLength < 2) return;
+        const mode = view.getUint8(1);
+        if (mode === CURSOR_MODE_HIDDEN || mode === CURSOR_MODE_DEFAULT) {
+          cursorMode = mode;
+          updateCursorDisplay();
+          return;
+        }
+        if (mode !== CURSOR_MODE_BITMAP || view.byteLength < 14) return;
+        const hotspotX = view.getUint16(2, true);
+        const hotspotY = view.getUint16(4, true);
+        const width = view.getUint16(6, true);
+        const height = view.getUint16(8, true);
+        const len = view.getUint32(10, true);
+        if (!width || !height || width > 512 || height > 512) return;
+        if (len !== width * height * 4 || 14 + len > view.byteLength) return;
+        if (!cursorLayer || !cursorCtx) return;
+        try {
+          const pixels = new Uint8ClampedArray(buffer, 14, len);
+          cursorLayer.width = width;
+          cursorLayer.height = height;
+          cursorCtx.putImageData(new ImageData(pixels, width, height), 0, 0);
+          cursorBitmapWidth = width;
+          cursorBitmapHeight = height;
+          cursorHotspotX = hotspotX;
+          cursorHotspotY = hotspotY;
+          cursorMode = CURSOR_MODE_BITMAP;
+          updateCursorDisplay();
+        } catch (error) {
+          console.error('[cursor] bitmap decode failed:', error);
+        }
+        return;
+      }
+      if (tag === S2C_SSH_OUTPUT) {
+        if (view.byteLength < 5) return;
+        const len = view.getUint32(1, true);
+        if (5 + len > view.byteLength) return;
+        if (term) term.write(new Uint8Array(buffer, 5, len));
+        return;
+      }
+      if (tag === S2C_SSH_EXIT) {
+        if (view.byteLength < 7) return;
+        const code = view.getUint32(1, true);
+        const len = view.getUint16(5, true);
+        let detail = '';
+        if (7 + len <= view.byteLength) {
+          detail = textDecoder.decode(new Uint8Array(buffer, 7, len));
+        }
+        addLog(`SSH 会话已退出 (exit code ${code})${detail ? ': ' + detail : ''}`);
+        updateStatus('SSH 会话已退出', 'info');
+        disconnect();
+        return;
+      }
       if (tag === S2C_STATUS) {
         if (view.byteLength < 7) return;
         const code = view.getUint8(1);
@@ -1196,7 +1534,325 @@
       }
     }
 
-    function connect() {
+    function startPing() {
+      if (pingInterval) clearInterval(pingInterval);
+      pingInterval = setInterval(() => {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          const bytes = new Uint8Array(5);
+          bytes[0] = C2S_PING;
+          new DataView(bytes.buffer).setUint32(1, Date.now() >>> 0, true);
+          netBytesTx += bytes.byteLength;
+          ws.send(bytes);
+        }
+      }, 3000);
+    }
+
+    function handleWsClose(ev) {
+      if (ev && ev.target && ws && ev.target !== ws) return;
+      releasePressedInputs();
+      addLog(`🔴 连接关闭: code=${ev.code} reason=${ev.reason || '无'}`);
+      if (intentionalClose) updateStatus('未连接', 'info');
+      else if (connected) updateStatus('连接已断开', 'error');
+      else updateStatus('连接失败', 'error');
+      connected = false;
+      activeMode = null;
+      intentionalClose = false;
+      bitmapRenderGeneration++;
+      pendingRenderFrame = null;
+      lastQueuedFrameWidth = 0;
+      lastQueuedFrameHeight = 0;
+      if (pingInterval) { clearInterval(pingInterval); pingInterval = null; }
+      resetNetStats();
+      setUIMode(false);
+      resetCursorState();
+      desktopWidth = 0;
+      desktopHeight = 0;
+      wheelAccum = 0;
+    }
+
+    const XTERM_VERSION = '6.0.0';
+    const XTERM_FIT_VERSION = '0.11.0';
+    const XTERM_SRI = {
+      css: 'sha384-n2n7twoohnW+d3myBKaUgl7DSiwidw6MkQy9oesGzkPpMjejKRR3XlnD+5yCdtBD',
+      js: 'sha384-f/1U6Z9wM4D71a5eRXEZnyOTMOvjqxr2XLwh+Go1OvIl3L3tOcvUrzudnhbECwl4',
+      fit: 'sha384-txoiwu4RR2GD3qySbaj+BbzibkLbSJRcfqGYMu6z1EqHil4A2dyBiBW5dlacG6OR'
+    };
+    const XTERM_CDNS = [
+      {
+        css: `https://cdn.jsdelivr.net/npm/@xterm/xterm@${XTERM_VERSION}/css/xterm.css`,
+        js: `https://cdn.jsdelivr.net/npm/@xterm/xterm@${XTERM_VERSION}/lib/xterm.js`,
+        fit: `https://cdn.jsdelivr.net/npm/@xterm/addon-fit@${XTERM_FIT_VERSION}/lib/addon-fit.js`
+      },
+      {
+        css: `https://unpkg.com/@xterm/xterm@${XTERM_VERSION}/css/xterm.css`,
+        js: `https://unpkg.com/@xterm/xterm@${XTERM_VERSION}/lib/xterm.js`,
+        fit: `https://unpkg.com/@xterm/addon-fit@${XTERM_FIT_VERSION}/lib/addon-fit.js`
+      },
+      {
+        css: `https://registry.npmmirror.com/@xterm/xterm/${XTERM_VERSION}/files/css/xterm.css`,
+        js: `https://registry.npmmirror.com/@xterm/xterm/${XTERM_VERSION}/files/lib/xterm.js`,
+        fit: `https://registry.npmmirror.com/@xterm/addon-fit/${XTERM_FIT_VERSION}/files/lib/addon-fit.js`
+      }
+    ];
+
+    function loadCssWithIntegrity(url, integrity) {
+      return new Promise((resolve, reject) => {
+        const link = document.createElement('link');
+        link.rel = 'stylesheet';
+        link.href = url;
+        link.integrity = integrity;
+        link.crossOrigin = 'anonymous';
+        const timer = setTimeout(() => { link.remove(); reject(new Error('加载超时')); }, 15000);
+        link.onload = () => { clearTimeout(timer); resolve(); };
+        link.onerror = () => { clearTimeout(timer); link.remove(); reject(new Error('加载失败')); };
+        document.head.appendChild(link);
+      });
+    }
+
+    function loadScriptWithIntegrity(url, integrity) {
+      return new Promise((resolve, reject) => {
+        const script = document.createElement('script');
+        script.src = url;
+        script.integrity = integrity;
+        script.crossOrigin = 'anonymous';
+        const timer = setTimeout(() => { script.remove(); reject(new Error('加载超时')); }, 20000);
+        script.onload = () => { clearTimeout(timer); resolve(); };
+        script.onerror = () => { clearTimeout(timer); script.remove(); reject(new Error('加载失败')); };
+        document.head.appendChild(script);
+      });
+    }
+
+    function loadXterm() {
+      if (typeof Terminal !== 'undefined' && typeof FitAddon !== 'undefined') return Promise.resolve();
+      if (xtermLoadPromise) return xtermLoadPromise;
+      xtermLoadPromise = (async () => {
+        let lastError = null;
+        for (const cdn of XTERM_CDNS) {
+          try {
+            await loadCssWithIntegrity(cdn.css, XTERM_SRI.css);
+            await loadScriptWithIntegrity(cdn.js, XTERM_SRI.js);
+            await loadScriptWithIntegrity(cdn.fit, XTERM_SRI.fit);
+            if (typeof Terminal === 'undefined' || typeof FitAddon === 'undefined') {
+              throw new Error('终端组件未正确暴露');
+            }
+            return;
+          } catch (e) {
+            lastError = e;
+            console.warn('[xterm] CDN 加载失败:', cdn.js, e);
+          }
+        }
+        xtermLoadPromise = null;
+        throw lastError || new Error('无法加载终端组件');
+      })();
+      return xtermLoadPromise;
+    }
+
+    function sshFontSizeValue() {
+      const sel = document.getElementById('sshFontSize');
+      const n = Number(sel && sel.value);
+      return [12, 14, 16, 18].includes(n) ? n : 14;
+    }
+
+    function ensureTerminal() {
+      if (term) return;
+      term = new Terminal({
+        fontFamily: "'Fira Code', 'JetBrains Mono', Menlo, Consolas, monospace",
+        fontSize: sshFontSizeValue(),
+        cursorBlink: true,
+        scrollback: 5000,
+        theme: {
+          background: '#000000',
+          foreground: '#f0f0f0',
+          cursor: '#4c9aff',
+          selectionBackground: 'rgba(76, 154, 255, 0.35)'
+        }
+      });
+      fitAddon = new FitAddon.FitAddon();
+      term.loadAddon(fitAddon);
+      term.open(terminalEl);
+      term.onData(data => {
+        if (activeMode !== 'ssh' || !connected) return;
+        sendSshData(data);
+      });
+      term.onResize(({ cols, rows }) => {
+        if (activeMode !== 'ssh' || !connected) return;
+        sendSshResize(cols, rows);
+      });
+      term.attachCustomKeyEventHandler((e) => {
+        if (e.type !== 'keydown') return true;
+        if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === 'C' || e.key === 'c')) {
+          const selection = term.getSelection();
+          if (selection && navigator.clipboard) {
+            navigator.clipboard.writeText(selection).catch(() => {});
+          }
+          return false;
+        }
+        if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === 'V' || e.key === 'v')) {
+          if (navigator.clipboard) {
+            navigator.clipboard.readText().then(text => {
+              if (text && activeMode === 'ssh' && connected) sendSshData(text);
+            }).catch(() => addLog('⚠️ 无法读取剪贴板，请检查浏览器权限', true));
+          }
+          return false;
+        }
+        return true;
+      });
+    }
+
+    function fitTerminal() {
+      if (!term || !fitAddon) return;
+      if (terminalScreenDiv.style.display === 'none') return;
+      try { fitAddon.fit(); } catch (e) {}
+    }
+
+    function scheduleSshFit() {
+      if (activeMode !== 'ssh') return;
+      if (sshResizeTimer) clearTimeout(sshResizeTimer);
+      sshResizeTimer = setTimeout(() => {
+        sshResizeTimer = null;
+        fitTerminal();
+      }, 120);
+    }
+
+    function sendSshData(text) {
+      const bytes = textEncoder.encode(text);
+      const frame = new Uint8Array(5 + bytes.length);
+      frame[0] = C2S_SSH_DATA;
+      new DataView(frame.buffer).setUint32(1, bytes.length, true);
+      frame.set(bytes, 5);
+      sendBinary(frame);
+    }
+
+    function sendSshResize(cols, rows) {
+      const frame = new Uint8Array(5);
+      const dv = new DataView(frame.buffer);
+      frame[0] = C2S_SSH_RESIZE;
+      dv.setUint16(1, cols, true);
+      dv.setUint16(3, rows, true);
+      sendBinary(frame);
+    }
+
+    async function connectSsh() {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        addLog('已有活动连接，先断开再重连');
+        disconnect();
+      }
+
+      const host = document.getElementById('sshHost').value.trim();
+      const port = document.getElementById('sshPort').value.trim() || '22';
+      const user = document.getElementById('sshUser').value.trim();
+      const pass = document.getElementById('sshPass').value;
+      const portNum = Number(port);
+
+      if (!host || !user || !pass) {
+        addLog('❌ 请完整填写服务器、用户名及密码', true);
+        updateStatus('参数缺失', 'error');
+        return;
+      }
+      if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+        addLog('❌ SSH 端口无效', true);
+        updateStatus('参数缺失', 'error');
+        return;
+      }
+
+      const fontSize = sshFontSizeValue();
+      try {
+        const remember = document.getElementById('sshRemember')?.checked !== false;
+        localStorage.setItem('ssh_host', host);
+        localStorage.setItem('ssh_port', port);
+        localStorage.setItem('ssh_user', user);
+        if (remember) localStorage.setItem('ssh_pass', pass);
+        else localStorage.removeItem('ssh_pass');
+        localStorage.setItem('ssh_remember', remember ? '1' : '0');
+        localStorage.setItem('ssh_font_size', String(fontSize));
+      } catch (e) {}
+
+      const originalText = sshConnectBtn.textContent;
+      sshConnectBtn.disabled = true;
+      sshConnectBtn.textContent = '⏳ 加载终端组件...';
+      try {
+        await loadXterm();
+      } catch (e) {
+        addLog(`❌ 终端组件加载失败（CDN 不可用）: ${e.message || e}`, true);
+        updateStatus('终端组件加载失败', 'error');
+        sshConnectBtn.disabled = false;
+        sshConnectBtn.textContent = originalText;
+        return;
+      }
+      sshConnectBtn.disabled = false;
+      sshConnectBtn.textContent = originalText;
+
+      ensureTerminal();
+      intentionalClose = false;
+      resetConnection();
+      activeMode = 'ssh';
+      updateStatus(`连接中 ${host}:${port} ...`, 'warn');
+
+      configWrapDiv.style.display = 'none';
+      screenDiv.style.display = 'none';
+      terminalScreenDiv.style.display = 'flex';
+      btnCad.style.display = 'none';
+      btnLog.style.display = 'none';
+      btnDisconnect.style.display = 'none';
+      if (netFpsItem) netFpsItem.style.display = 'none';
+      netStatsEl.classList.remove('active');
+
+      term.reset();
+      term.options.fontSize = fontSize;
+      fitTerminal();
+      const cols = term.cols || 80;
+      const rows = term.rows || 24;
+
+      let pathPrefix = window.location.pathname;
+      if (pathPrefix.endsWith('/')) {
+        pathPrefix = pathPrefix.slice(0, -1);
+      }
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const wsUrl = `${proto}//${location.host}${pathPrefix}/ssh`;
+
+      addLog('🔐 凭据已加密，将通过首帧发送');
+      ws = new WebSocket(wsUrl);
+      ws.binaryType = 'arraybuffer';
+
+      ws.onopen = async function() {
+        try {
+          const frame = await buildAuthFrame({
+            host, port: portNum, user, pass,
+            width: cols, height: rows,
+            codec: '', quality: 0
+          });
+          ws.send(frame);
+          netBytesTx += frame.byteLength;
+        } catch (e) {
+          addLog(`❌ 凭据加密失败: ${e.message || e}`, true);
+          ws.close();
+          return;
+        }
+        addLog(`🔌 WebSocket 已连接, 正在建立 SSH 会话 (${host}:${port})`);
+        updateStatus('等待 SSH 会话就绪...', 'warn');
+        startNetStats();
+        startPing();
+      };
+
+      ws.onmessage = function(event) {
+        if (event.data instanceof Blob) {
+          event.data.arrayBuffer().then(handleServerMessage).catch(error => console.error('[ws] read failed:', error));
+        } else if (event.data instanceof ArrayBuffer) {
+          handleServerMessage(event.data);
+        } else if (ArrayBuffer.isView(event.data)) {
+          handleServerMessage(event.data.buffer.slice(event.data.byteOffset, event.data.byteOffset + event.data.byteLength));
+        }
+      };
+
+      ws.onclose = handleWsClose;
+
+      ws.onerror = function() {
+        addLog('WebSocket 错误', true);
+        updateStatus('连接错误', 'error');
+      };
+    }
+
+    function connectRdp() {
       if (ws && ws.readyState === WebSocket.OPEN) {
         addLog('已有活动连接，先断开再重连');
         disconnect();
@@ -1233,11 +1889,14 @@
         localStorage.setItem('rdp_quality', qualityVal);
       } catch(e) {}
 
+      intentionalClose = false;
       resetConnection();
+      activeMode = 'rdp';
       setUIMode(false);
       updateStatus(`连接中 ${host}:${port} ...`, 'warn');
-      configFormDiv.style.display = 'none';
+      configWrapDiv.style.display = 'none';
       screenDiv.style.display = 'flex';
+      terminalScreenDiv.style.display = 'none';
       btnCad.style.display = 'none';
       btnLog.style.display = 'none';
       btnDisconnect.style.display = 'none';
@@ -1275,16 +1934,7 @@
         addLog(`🔌 WebSocket 已连接, 正在建立 RDP 会话 (${host}:${port})`);
         updateStatus('等待桌面就绪...', 'warn');
         startNetStats();
-        if (pingInterval) clearInterval(pingInterval);
-        pingInterval = setInterval(() => {
-          if (ws && ws.readyState === WebSocket.OPEN) {
-            const bytes = new Uint8Array(5);
-            bytes[0] = C2S_PING;
-            new DataView(bytes.buffer).setUint32(1, Date.now() >>> 0, true);
-            netBytesTx += bytes.byteLength;
-            ws.send(bytes);
-          }
-        }, 3000);
+        startPing();
       };
 
         ws.onmessage = function(event) {
@@ -1297,23 +1947,7 @@
           }
         };
 
-        ws.onclose = function(ev) {
-          releasePressedInputs();
-          addLog(`🔴 连接关闭: code=${ev.code} reason=${ev.reason || '无'}`);
-          if (connected) updateStatus('连接已断开', 'error');
-          else updateStatus('连接失败', 'error');
-          connected = false;
-          bitmapRenderGeneration++;
-          pendingRenderFrame = null;
-          lastQueuedFrameWidth = 0;
-          lastQueuedFrameHeight = 0;
-          if (pingInterval) { clearInterval(pingInterval); pingInterval = null; }
-          resetNetStats();
-          setUIMode(false);
-          desktopWidth = 0;
-          desktopHeight = 0;
-          wheelAccum = 0;
-        };
+        ws.onclose = handleWsClose;
         
         ws.onerror = function() {
           addLog(`WebSocket 错误`, true);
@@ -1323,6 +1957,7 @@
     
     function disconnect() {
       releasePressedInputs();
+      intentionalClose = true;
       if (ws) {
         try { ws.close(1000, "用户主动断开"); } catch(e) {}
         ws = null;
@@ -1333,7 +1968,9 @@
       }
       resetNetStats();
       connected = false;
+      activeMode = null;
       setUIMode(false);
+      resetCursorState();
       updateStatus('未连接', 'info');
       addLog('已主动断开远程会话');
       wheelAccum = 0;
@@ -1357,7 +1994,8 @@
         logDiv.style.display = 'none';
         btnLog.innerHTML = '📋 日志';
       }
-      fitCanvasToViewport();
+      if (activeMode === 'ssh') fitTerminal();
+      else fitCanvasToViewport();
     }
     
     function updateClearButtonVisibility(inputElement, clearBtn) {
@@ -1514,12 +2152,14 @@
       }, { passive: false });
     }
     
-    window.connect = connect;
+    window.connect = connectRdp;
+    window.connectSsh = connectSsh;
     window.disconnect = disconnect;
     window.sendCtrlAltDel = sendCtrlAltDel;
     window.toggleLog = toggleLog;
     
-    if (connectBtn) connectBtn.onclick = connect;
+    if (connectBtn) connectBtn.onclick = connectRdp;
+    if (sshConnectBtn) sshConnectBtn.onclick = connectSsh;
     if (btnCad) btnCad.onclick = sendCtrlAltDel;
     if (btnLog) btnLog.onclick = toggleLog;
     if (btnDisconnect) btnDisconnect.onclick = disconnect;
@@ -1560,6 +2200,25 @@
           qualityInp.value = savedQuality;
           if (qualityVal) qualityVal.textContent = savedQuality;
         }
+        const sshHost = localStorage.getItem('ssh_host');
+        const sshPort = localStorage.getItem('ssh_port');
+        const sshUser = localStorage.getItem('ssh_user');
+        const sshPass = localStorage.getItem('ssh_pass');
+        const sshRemember = localStorage.getItem('ssh_remember') !== '0';
+        if (sshHost) document.getElementById('sshHost').value = sshHost;
+        if (sshPort) document.getElementById('sshPort').value = sshPort;
+        if (sshUser) document.getElementById('sshUser').value = sshUser;
+        if (sshRemember && sshPass) {
+          document.getElementById('sshPass').value = sshPass;
+        }
+        const sshChk = document.getElementById('sshRemember');
+        if (sshChk) sshChk.checked = sshRemember;
+        const savedFont = localStorage.getItem('ssh_font_size');
+        const fontSel = document.getElementById('sshFontSize');
+        if (savedFont && fontSel) {
+          const found = Array.from(fontSel.options).some(o => o.value === savedFont);
+          if (found) fontSel.value = savedFont;
+        }
         if (host || user) {
           addLog('📝 已恢复上次填写的连接信息');
         }
@@ -1575,13 +2234,30 @@
       });
     }
 
+    const sshFontSizeSel = document.getElementById('sshFontSize');
+    if (sshFontSizeSel) {
+      sshFontSizeSel.addEventListener('change', () => {
+        const size = sshFontSizeValue();
+        try { localStorage.setItem('ssh_font_size', String(size)); } catch (e) {}
+        if (term) {
+          term.options.fontSize = size;
+          scheduleSshFit();
+        }
+      });
+    }
+
+    if (typeof ResizeObserver !== 'undefined') {
+      const terminalResizeObserver = new ResizeObserver(() => scheduleSshFit());
+      terminalResizeObserver.observe(terminalScreenDiv);
+    }
+
     initClearButtons();
     attachCanvasEvents();
     restoreSavedConfig();
     
     setUIMode(false);
     updateStatus('未连接', 'info');
-    addLog('🎯 RDP 客户端已准备。输入框有内容时右侧显示 ✕ 清除按钮，无内容自动隐藏。');
+    addLog('🎯 远程会话客户端已准备。左侧 RDP、右侧 SSH 终端，输入框有内容时显示 ✕ 清除按钮。');
     logDiv.innerHTML = '';
   })();
 </script>
