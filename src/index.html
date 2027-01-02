@@ -402,7 +402,7 @@
     box-shadow: 0 12px 28px rgba(0, 0, 0, 0.5);
     border: 1px solid rgba(255, 255, 255, 0.1);
     transition: box-shadow 0.2s;
-    cursor: crosshair;
+    cursor: default;
   }
 
   #canvas.cursor-hidden {
@@ -1172,6 +1172,11 @@
       cursorLayer.style.height = Math.max(1, Math.round(cursorBitmapHeight * scaleY)) + 'px';
     }
 
+    function setCursorPosition(pos) {
+      cursorPos = { x: pos.x, y: pos.y };
+      updateCursorDisplay();
+    }
+
     function resetCursorState() {
       cursorMode = CURSOR_MODE_DEFAULT;
       cursorBitmapWidth = 0;
@@ -1464,8 +1469,7 @@
       }
       if (tag === S2C_CURSOR_POS) {
         if (view.byteLength < 5) return;
-        cursorPos = { x: view.getUint16(1, true), y: view.getUint16(3, true) };
-        updateCursorDisplay();
+        setCursorPosition({ x: view.getUint16(1, true), y: view.getUint16(3, true) });
         return;
       }
       if (tag === S2C_CURSOR) {
@@ -2102,6 +2106,7 @@
         canvas.setPointerCapture(e.pointerId);
         const pos = getCanvasCoords(e);
         lastMousePosition = pos;
+        setCursorPosition(pos);
         pressedPointers.set(e.pointerId, e.button);
         sendMouseButton(true, e.button, pos.x, pos.y);
       });
@@ -2112,6 +2117,7 @@
         e.preventDefault();
         const pos = getCanvasCoords(e);
         lastMousePosition = pos;
+        setCursorPosition(pos);
         sendMouseButton(false, button, pos.x, pos.y);
       };
       canvas.addEventListener('pointerup', releasePointer);
@@ -2127,6 +2133,7 @@
             mouseMoveScheduled = false;
             if (!connected || !pendingMousePosition) return;
             lastMousePosition = pendingMousePosition;
+            setCursorPosition(lastMousePosition);
             sendMouseMove(lastMousePosition.x, lastMousePosition.y);
             pendingMousePosition = null;
           });
@@ -2148,6 +2155,7 @@
         if (!notches) return;
         wheelAccum -= notches * 100;
         // RDP 滚轮单位为正表示向上（远离用户），与浏览器 deltaY 方向相反
+        setCursorPosition(pos);
         sendWheel(-notches, pos.x, pos.y);
       }, { passive: false });
     }
