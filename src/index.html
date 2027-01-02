@@ -405,10 +405,6 @@
     cursor: default;
   }
 
-  #canvas.cursor-hidden {
-    cursor: none;
-  }
-
   #screen:focus-within #canvas {
     outline: 2px solid var(--accent);
     outline-offset: 4px;
@@ -418,14 +414,6 @@
     position: relative;
     line-height: 0;
     flex: none;
-  }
-
-  #cursorLayer {
-    position: absolute;
-    left: 0;
-    top: 0;
-    pointer-events: none;
-    display: none;
   }
 
   #terminalScreen {
@@ -668,7 +656,6 @@
 <div id="screen" style="display:none;">
   <div id="canvasWrap">
     <canvas id="canvas" width="800" height="600"></canvas>
-    <canvas id="cursorLayer" aria-hidden="true"></canvas>
   </div>
   <textarea id="imeInput" aria-hidden="true" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" style="position:fixed; left:-9999px; top:0; width:1px; height:1px; opacity:0; pointer-events:none;"></textarea>
 </div>
@@ -806,9 +793,7 @@
         C2S_PING = 0x09, C2S_TEXT = 0x0A,
         C2S_SSH_DATA = 0x20, C2S_SSH_RESIZE = 0x21;
   const S2C_FRAME = 0x01, S2C_STATUS = 0x02, S2C_DESKTOP_SIZE = 0x03, S2C_PONG = 0x04,
-        S2C_CURSOR_POS = 0x05, S2C_CURSOR = 0x06,
         S2C_SSH_OUTPUT = 0x20, S2C_SSH_EXIT = 0x21;
-  const CURSOR_MODE_HIDDEN = 0, CURSOR_MODE_DEFAULT = 1, CURSOR_MODE_BITMAP = 2;
   const SPECIAL_CTRL_ALT_DEL = 1;
   const CODEC_WIRE = { 'webp-lossless': 1, 'webp': 2, 'jpeg': 3, 'png': 4 };
   const AUTH_VERSION = 1;
@@ -874,8 +859,6 @@
 
   (function(){
     const canvas = document.getElementById('canvas');
-    const cursorLayer = document.getElementById('cursorLayer');
-    const cursorCtx = cursorLayer ? cursorLayer.getContext('2d') : null;
     const imeInput = document.getElementById('imeInput');
     const ctx = canvas.getContext('2d');
     const statusSpan = document.getElementById('status');
@@ -913,13 +896,6 @@
     let lastQueuedFrameWidth = 0;
     let lastQueuedFrameHeight = 0;
     let bitmapRenderGeneration = 0;
-    let cursorMode = CURSOR_MODE_DEFAULT;
-    let cursorBitmapWidth = 0;
-    let cursorBitmapHeight = 0;
-    let cursorHotspotX = 0;
-    let cursorHotspotY = 0;
-    let cursorPos = { x: 0, y: 0 };
-
 
     let netBytesRx = 0;
     let netBytesTx = 0;
@@ -1014,7 +990,6 @@
         btnLog.style.display = 'inline-flex';
         btnDisconnect.style.display = 'inline-flex';
         if (netFpsItem) netFpsItem.style.display = 'none';
-        updateCursorDisplay();
         setTimeout(() => {
           fitTerminal();
           if (term) term.focus();
@@ -1027,7 +1002,6 @@
         btnLog.style.display = 'none';
         btnDisconnect.style.display = 'none';
         if (netFpsItem) netFpsItem.style.display = '';
-        updateCursorDisplay();
         if (imeInput) imeInput.blur();
         if (term) term.blur();
         if (canvas) {
@@ -1055,7 +1029,6 @@
       desktopHeight = 0;
       wheelAccum = 0;
       statusChain = Promise.resolve();
-      resetCursorState();
     }
 
     function sendBinary(bytes) {
@@ -1141,52 +1114,6 @@
       if (document.hidden) releasePressedInputs();
     });
 
-    function updateCursorDisplay() {
-      if (!cursorLayer || !canvas) return;
-      if (!connected || activeMode !== 'rdp' || cursorMode === CURSOR_MODE_DEFAULT) {
-        cursorLayer.style.display = 'none';
-        canvas.classList.remove('cursor-hidden');
-        return;
-      }
-      if (cursorMode === CURSOR_MODE_HIDDEN) {
-        cursorLayer.style.display = 'none';
-        canvas.classList.add('cursor-hidden');
-        return;
-      }
-      // 自定义位图光标：隐藏本地光标，按桌面坐标与显示缩放定位叠加层
-      canvas.classList.add('cursor-hidden');
-      const cw = canvas.clientWidth;
-      const ch = canvas.clientHeight;
-      if (!cw || !ch || !canvas.width || !canvas.height || !cursorBitmapWidth || !cursorBitmapHeight) {
-        cursorLayer.style.display = 'none';
-        return;
-      }
-      const scaleX = cw / canvas.width;
-      const scaleY = ch / canvas.height;
-      const left = (cursorPos.x - cursorHotspotX) * scaleX + canvas.clientLeft;
-      const top = (cursorPos.y - cursorHotspotY) * scaleY + canvas.clientTop;
-      cursorLayer.style.display = 'block';
-      cursorLayer.style.left = left + 'px';
-      cursorLayer.style.top = top + 'px';
-      cursorLayer.style.width = Math.max(1, Math.round(cursorBitmapWidth * scaleX)) + 'px';
-      cursorLayer.style.height = Math.max(1, Math.round(cursorBitmapHeight * scaleY)) + 'px';
-    }
-
-    function setCursorPosition(pos) {
-      cursorPos = { x: pos.x, y: pos.y };
-      updateCursorDisplay();
-    }
-
-    function resetCursorState() {
-      cursorMode = CURSOR_MODE_DEFAULT;
-      cursorBitmapWidth = 0;
-      cursorBitmapHeight = 0;
-      cursorHotspotX = 0;
-      cursorHotspotY = 0;
-      cursorPos = { x: 0, y: 0 };
-      updateCursorDisplay();
-    }
-
     function fitCanvasToViewport() {
       if (!canvas.width || !canvas.height) return;
 
@@ -1197,7 +1124,6 @@
       const ratio = Math.min(availW / canvas.width, availH / canvas.height, 1.0);
       canvas.style.width = Math.floor(canvas.width * ratio) + 'px';
       canvas.style.height = Math.floor(canvas.height * ratio) + 'px';
-      updateCursorDisplay();
     }
 
     function setDesktopSize(width, height) {
@@ -1467,44 +1393,6 @@
         }
         return;
       }
-      if (tag === S2C_CURSOR_POS) {
-        if (view.byteLength < 5) return;
-        setCursorPosition({ x: view.getUint16(1, true), y: view.getUint16(3, true) });
-        return;
-      }
-      if (tag === S2C_CURSOR) {
-        if (view.byteLength < 2) return;
-        const mode = view.getUint8(1);
-        if (mode === CURSOR_MODE_HIDDEN || mode === CURSOR_MODE_DEFAULT) {
-          cursorMode = mode;
-          updateCursorDisplay();
-          return;
-        }
-        if (mode !== CURSOR_MODE_BITMAP || view.byteLength < 14) return;
-        const hotspotX = view.getUint16(2, true);
-        const hotspotY = view.getUint16(4, true);
-        const width = view.getUint16(6, true);
-        const height = view.getUint16(8, true);
-        const len = view.getUint32(10, true);
-        if (!width || !height || width > 512 || height > 512) return;
-        if (len !== width * height * 4 || 14 + len > view.byteLength) return;
-        if (!cursorLayer || !cursorCtx) return;
-        try {
-          const pixels = new Uint8ClampedArray(buffer, 14, len);
-          cursorLayer.width = width;
-          cursorLayer.height = height;
-          cursorCtx.putImageData(new ImageData(pixels, width, height), 0, 0);
-          cursorBitmapWidth = width;
-          cursorBitmapHeight = height;
-          cursorHotspotX = hotspotX;
-          cursorHotspotY = hotspotY;
-          cursorMode = CURSOR_MODE_BITMAP;
-          updateCursorDisplay();
-        } catch (error) {
-          console.error('[cursor] bitmap decode failed:', error);
-        }
-        return;
-      }
       if (tag === S2C_SSH_OUTPUT) {
         if (view.byteLength < 5) return;
         const len = view.getUint32(1, true);
@@ -1568,7 +1456,6 @@
       if (pingInterval) { clearInterval(pingInterval); pingInterval = null; }
       resetNetStats();
       setUIMode(false);
-      resetCursorState();
       desktopWidth = 0;
       desktopHeight = 0;
       wheelAccum = 0;
@@ -1974,7 +1861,6 @@
       connected = false;
       activeMode = null;
       setUIMode(false);
-      resetCursorState();
       updateStatus('未连接', 'info');
       addLog('已主动断开远程会话');
       wheelAccum = 0;
@@ -2106,7 +1992,6 @@
         canvas.setPointerCapture(e.pointerId);
         const pos = getCanvasCoords(e);
         lastMousePosition = pos;
-        setCursorPosition(pos);
         pressedPointers.set(e.pointerId, e.button);
         sendMouseButton(true, e.button, pos.x, pos.y);
       });
@@ -2117,7 +2002,6 @@
         e.preventDefault();
         const pos = getCanvasCoords(e);
         lastMousePosition = pos;
-        setCursorPosition(pos);
         sendMouseButton(false, button, pos.x, pos.y);
       };
       canvas.addEventListener('pointerup', releasePointer);
@@ -2133,7 +2017,6 @@
             mouseMoveScheduled = false;
             if (!connected || !pendingMousePosition) return;
             lastMousePosition = pendingMousePosition;
-            setCursorPosition(lastMousePosition);
             sendMouseMove(lastMousePosition.x, lastMousePosition.y);
             pendingMousePosition = null;
           });
@@ -2155,7 +2038,6 @@
         if (!notches) return;
         wheelAccum -= notches * 100;
         // RDP 滚轮单位为正表示向上（远离用户），与浏览器 deltaY 方向相反
-        setCursorPosition(pos);
         sendWheel(-notches, pos.x, pos.y);
       }, { passive: false });
     }
